@@ -12,8 +12,10 @@ export const DEFAULT_CODEX_SANDBOX = "workspace-write";
 export const DEFAULT_JEV_MODELS = {
   typesafe: "jev-1.14.0",
   openrouter: "typesafe/jev-1.14-20261014",
+  openai: "gpt-6-luna",
 } as const;
 export const TYPESAFE_API_KEY_ENV = "TYPESAFE_API_KEY";
+export const OPENAI_API_KEY_ENV = "OPENAI_API_KEY";
 export const OPENROUTER_API_KEY_ENV = "OPENROUTER_API_KEY";
 export const DEFAULT_CONFIDENTIAL_EXCLUDED_MODELS: string[] = [];
 export const DEFAULT_MAX_RUNNING = 6;
@@ -150,7 +152,7 @@ export type Config = {
   jev: {
     model: string;
     apiKeyEnv?: string;
-    provider: "typesafe" | "openrouter";
+    provider: "typesafe" | "openrouter" | "openai";
     zdr: boolean;
   };
   quota: { enabled: boolean; providers: Partial<Record<HarnessName, string>> };
@@ -209,6 +211,7 @@ export function configPath(): string {
 export function jevApiKeyEnv(config: Config): string {
   if (config.jev.apiKeyEnv) return config.jev.apiKeyEnv;
   if (config.jev.provider === "openrouter") return OPENROUTER_API_KEY_ENV;
+  if (config.jev.provider === "openai") return OPENAI_API_KEY_ENV;
   return TYPESAFE_API_KEY_ENV;
 }
 

@@ -41,6 +41,17 @@ test("Jev key follows the provider unless overridden", () => {
     jev: { ...DEFAULT_CONFIG.jev, provider: "openrouter" as const },
   };
   expect(jevApiKeyEnv(openrouter)).toBe("OPENROUTER_API_KEY");
+  const openai = {
+    ...DEFAULT_CONFIG,
+    jev: { ...DEFAULT_CONFIG.jev, provider: "openai" as const },
+  };
+  expect(jevApiKeyEnv(openai)).toBe("OPENAI_API_KEY");
+  expect(
+    jevApiKeyEnv({
+      ...openai,
+      jev: { ...openai.jev, apiKeyEnv: "CUSTOM_OPENAI_KEY" },
+    }),
+  ).toBe("CUSTOM_OPENAI_KEY");
   expect(
     jevApiKeyEnv({
       ...openrouter,
@@ -207,6 +218,11 @@ test("the default Jev model is a pinned version named for the provider", async (
     JSON.stringify({ jev: { provider: "openrouter", model: "jev-latest" } }),
   );
   expect((await loadConfig()).jev.model).toBe("jev-latest");
+  await writeFile(
+    join(directory, "config.json"),
+    JSON.stringify({ jev: { provider: "openai" } }),
+  );
+  expect((await loadConfig()).jev.model).toBe("gpt-6-luna");
 });
 
 test("config identity rejects ambiguous Pi paths and matches families by tokens", async () => {

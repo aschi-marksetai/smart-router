@@ -189,6 +189,41 @@ test("selects OpenRouter Jev, prompts for its key, and confirms routing ZDR", as
   assertConsumed();
 });
 
+test("selects OpenAI, saves its key, and follows the provider default", async () => {
+  await setup();
+  const { deps, assertConsumed } = scripted({
+    select: [
+      {
+        ...answer("Jev provider", "openai"),
+        check: (options) =>
+          expect(options.options).toContainEqual({
+            value: "openai",
+            label: "OpenAI",
+          }),
+      },
+    ],
+    password: [
+      answer("Paste your OpenAI API key (for Jev routing)", "openai-key"),
+    ],
+    confirm: [
+      answer(
+        "Disable OpenAI prompt caching for routing calls? Zero data retention itself is an OpenAI organization setting.",
+        true,
+      ),
+    ],
+  });
+  await runInit({ section: "models" }, deps);
+  expect((await loadConfig()).jev).toEqual({
+    provider: "openai",
+    model: "gpt-6-luna",
+    zdr: true,
+  });
+  expect(await readFile(join(directory, ".env"), "utf8")).toBe(
+    "OPENAI_API_KEY=openai-key",
+  );
+  assertConsumed();
+});
+
 test("auth sets harnesses, capabilities, provider env vars, and codexbar quota", async () => {
   await setup();
   // prettier-ignore

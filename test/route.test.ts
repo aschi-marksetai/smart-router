@@ -729,11 +729,15 @@ test("requires a stopping point only for configured Jev picks", () => {
   expect(needsStoppingPoint(config, { ...result, fellBack: true })).toBe(false);
 });
 
-for (const provider of ["openrouter", "typesafe"] as const) {
+for (const provider of ["openrouter", "typesafe", "openai"] as const) {
   for (const key of [undefined, ""]) {
     test(`${provider} falls back without a request when the key is ${String(key)}`, async () => {
       const keyEnv =
-        provider === "openrouter" ? "OPENROUTER_API_KEY" : "TYPESAFE_API_KEY";
+        provider === "openai"
+          ? "OPENAI_API_KEY"
+          : provider === "openrouter"
+            ? "OPENROUTER_API_KEY"
+            : "TYPESAFE_API_KEY";
       const previousKey = process.env[keyEnv];
       restoreEnvironmentVariable(keyEnv, key);
       const fetchSpy = spyOn(globalThis, "fetch").mockRejectedValue(
@@ -2269,4 +2273,219 @@ test("arena judge excludes all runner families even under quota pressure", async
   expect(judge.pick).toBe("codex:astra@high");
   expect(judge.limitsRelaxed).toBe(true);
   expect(judge.candidates).toEqual(["codex:astra"]);
+});
+
+function openAIReply(questions: ReturnType<typeof routeQuestions>) {
+  return {
+    model: "gpt-6-luna",
+    answers: Object.entries(questions).map(([name, question]) => {
+      if (question.type !== "choice")
+        return { name, type: "predicate", probability: 0.8 };
+      const values = Object.keys(question.criteria);
+      return {
+        name,
+        type: "choice",
+        choice: values[0],
+        confidence: 0.9,
+        probabilities: values.map((value, index) => ({
+          value,
+          probability: index === 0 ? 1 : 0,
+        })),
+      };
+    }),
+  };
+}
+
+for (const zdr of [true, false]) {
+  test(`OpenAI maps requests and answers with zdr=${zdr}`, async () => {
+    const keyEnv = "SMART_ROUTER_TEST_OPENAI_KEY";
+    process.env[keyEnv] = "openai-test-key";
+    try {
+      const routeConfig: Config = {
+        ...config,
+        jev: {
+          provider: "openai",
+          model: "gpt-6-luna",
+          apiKeyEnv: keyEnv,
+          zdr,
+        },
+      };
+      const state = await route("Fix a parser bug", { dryRun: true }, deps());
+      if (!("preferences" in state)) throw new Error("missing state");
+      const questions = routeQuestions(state.candidates);
+      let calls = 0;
+      const client = defaultRouteDeps(routeConfig, async (url, init) => {
+        calls++;
+        expect(url).toBe("https://api.openai.com/v1/decisions");
+        expect(init?.method).toBe("POST");
+        expect(init?.headers).toEqual({
+          Authorization: "Bearer openai-test-key",
+          "Content-Type": "application/json",
+        });
+        expect(init?.signal).toBeInstanceOf(AbortSignal);
+        const body = JSON.parse(String(init?.body));
+        expect(body.model).toBe("gpt-6-luna");
+        const {
+          constraints,
+          excluded,
+          experiments,
+          limitsRelaxed,
+          ...expectedState
+        } = state;
+        expect(JSON.parse(body.input)).toEqual(expectedState);
+        expect(body.prompt_cache_options).toEqual(
+          zdr ? { mode: "explicit" } : undefined,
+        );
+        expect(body.questions[0]).toEqual({
+          type: "choice",
+          name: "model",
+          instructions: questions.model.instructions,
+          choices: Object.entries(questions.model.criteria).map(
+            ([value, description]) => ({ value, description }),
+          ),
+        });
+        expect(body.questions[2]).toEqual({
+          type: "predicate",
+          name: "needsBrowser",
+          instructions: questions.needsBrowser.instructions,
+        });
+        const reply = openAIReply(questions);
+        reply.answers.reverse();
+        return Response.json({
+          ...reply,
+          answers: [...reply.answers, { name: "extra", type: "irrelevant" }],
+        });
+      }).client;
+      const result = record(
+        await route(
+          "Fix a parser bug",
+          {},
+          deps({ config: routeConfig, client }),
+        ),
+      );
+      expect(result.kind, result.reason).toBe("routed");
+      expect(result.probabilities).toEqual({
+        "claude:opus": 1,
+        "codex:terra": 0,
+        "pi:openrouter/model": 0,
+      });
+      expect(result.inputs.jevServedModel).toBe("gpt-6-luna");
+      expect(result.needsBrowser).toBe(0.8);
+      expect(calls).toBe(1);
+    } finally {
+      delete process.env[keyEnv];
+    }
+  });
+}
+
+test("OpenAI malformed replies, HTTP errors and aborted requests fall back", async () => {
+  const keyEnv = "SMART_ROUTER_TEST_OPENAI_KEY";
+  process.env[keyEnv] = "openai-test-key";
+  try {
+    const routeConfig: Config = {
+      ...config,
+      jev: {
+        provider: "openai",
+        model: "gpt-6-luna",
+        apiKeyEnv: keyEnv,
+        zdr: true,
+      },
+    };
+    const state = await route("task", { dryRun: true }, deps());
+    if (!("preferences" in state)) throw new Error("missing state");
+    const fixture = openAIReply(routeQuestions(state.candidates));
+    const malformedOpenAIReplies: unknown[] = [null, {}, { answers: [] }];
+    const mutations = [
+      { name: "wrong" },
+      { type: "score" },
+      { probabilities: null },
+      { probabilities: [{ value: null, probability: 1 }] },
+      { probabilities: [{ value: "claude:opus", probability: 2 }] },
+      { choice: "unknown" },
+      { probabilities: [] },
+      { confidence: null },
+    ];
+    for (const mutation of mutations) {
+      const reply = structuredClone(fixture);
+      Object.assign(reply.answers[0], mutation);
+      malformedOpenAIReplies.push(reply);
+    }
+    const predicate = structuredClone(fixture);
+    Object.assign(predicate.answers[2], { type: "choice" });
+    const badProbability = structuredClone(fixture);
+    Object.assign(badProbability.answers[2], { probability: null });
+    const missing = structuredClone(fixture);
+    missing.answers.pop();
+    const cases = [
+      ...malformedOpenAIReplies,
+      predicate,
+      badProbability,
+      missing,
+    ];
+    for (const payload of cases) {
+      const client = defaultRouteDeps(routeConfig, async () =>
+        Response.json(payload),
+      ).client;
+      expect(
+        record(await route("task", {}, deps({ config: routeConfig, client })))
+          .kind,
+      ).toBe("fallback");
+    }
+    for (const failure of ["http", "timeout", "abort", "json"]) {
+      let calls = 0;
+      const client = defaultRouteDeps(routeConfig, async () => {
+        calls++;
+        if (failure === "timeout")
+          throw new DOMException("Timed out", "TimeoutError");
+        if (failure === "abort")
+          throw new DOMException("Aborted", "AbortError");
+        if (failure === "json") return new Response("invalid JSON");
+        return new Response("unavailable", { status: 503 });
+      }).client;
+      expect(
+        record(await route("task", {}, deps({ config: routeConfig, client })))
+          .kind,
+      ).toBe("fallback");
+      expect(calls).toBe(1);
+    }
+  } finally {
+    delete process.env[keyEnv];
+  }
+});
+
+test("OpenAI uses a ten-second deadline and falls back when its signal aborts", async () => {
+  const keyEnv = "SMART_ROUTER_TEST_OPENAI_KEY";
+  process.env[keyEnv] = "openai-test-key";
+  const timeout = spyOn(AbortSignal, "timeout").mockImplementation(
+    (milliseconds) => {
+      expect(milliseconds).toBe(10_000);
+      return AbortSignal.abort(new DOMException("Timed out", "TimeoutError"));
+    },
+  );
+  try {
+    const routeConfig: Config = {
+      ...config,
+      jev: {
+        provider: "openai",
+        model: "gpt-6-luna",
+        apiKeyEnv: keyEnv,
+        zdr: true,
+      },
+    };
+    let calls = 0;
+    const client = defaultRouteDeps(routeConfig, async (_url, init) => {
+      calls++;
+      init?.signal?.throwIfAborted();
+      throw new Error("expected aborted signal");
+    }).client;
+    expect(
+      record(await route("task", {}, deps({ config: routeConfig, client })))
+        .kind,
+    ).toBe("fallback");
+    expect(calls).toBe(1);
+    expect(timeout).toHaveBeenCalledTimes(1);
+  } finally {
+    timeout.mockRestore();
+    delete process.env[keyEnv];
+  }
 });

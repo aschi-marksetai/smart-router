@@ -638,6 +638,7 @@ export async function runInit(
       options: [
         { value: "typesafe", label: "TypeSafe" },
         { value: "openrouter", label: "OpenRouter" },
+        { value: "openai", label: "OpenAI" },
       ],
       initialValue: config.jev.provider ?? "typesafe",
     }),
@@ -650,10 +651,11 @@ export async function runInit(
   if (!deps.env[keyEnvironmentVariable]) {
     const apiKey = await prompt(
       deps.prompts.password({
-        message:
-          config.jev.provider === "openrouter"
-            ? "Paste your OpenRouter API key (for Jev routing)"
-            : `Paste your TypeSafe API key (for Jev routing) — get one at ${TYPESAFE_KEYS_URL}`,
+        message: {
+          openrouter: "Paste your OpenRouter API key (for Jev routing)",
+          openai: "Paste your OpenAI API key (for Jev routing)",
+          typesafe: `Paste your TypeSafe API key (for Jev routing) — get one at ${TYPESAFE_KEYS_URL}`,
+        }[config.jev.provider],
       }),
       deps,
     );
@@ -670,10 +672,16 @@ export async function runInit(
       );
     }
   }
-  if (config.jev.provider === "openrouter") {
+  if (
+    config.jev.provider === "openrouter" ||
+    config.jev.provider === "openai"
+  ) {
     config.jev.zdr = await prompt(
       deps.prompts.confirm({
-        message: "Require zero data retention for routing calls?",
+        message:
+          config.jev.provider === "openai"
+            ? "Disable OpenAI prompt caching for routing calls? Zero data retention itself is an OpenAI organization setting."
+            : "Require zero data retention for routing calls?",
         initialValue: config.jev.zdr ?? false,
       }),
       deps,

@@ -36,7 +36,12 @@ export type Detection = {
   codexbar: { installed: boolean };
 };
 export type DoctorResult = Detection & {
-  jev: { provider: Config["jev"]["provider"]; keyEnv: string; keySet: boolean };
+  jev: {
+    provider: Config["jev"]["provider"];
+    keyEnv: string;
+    keySet: boolean;
+    retention?: string;
+  };
   candidates: string[];
   availableModels: string[];
 };
@@ -152,6 +157,12 @@ export async function doctor(
       provider: config.jev.provider,
       keyEnv,
       keySet: Boolean(process.env[keyEnv]),
+      ...(config.jev.provider === "openai"
+        ? {
+            retention:
+              "True zero data retention for OpenAI is an organization setting; jev.zdr disables prompt caching only.",
+          }
+        : {}),
     },
     candidates: buildCandidates(config, detection),
     availableModels: [...new Set(availableModels)],

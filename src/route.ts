@@ -69,6 +69,9 @@ const MAX_TASK_LENGTH = 8_000;
 export const OPENROUTER_API_BASE_URL = "https://openrouter.ai/api";
 export const OPENROUTER_ZDR_URL = `${OPENROUTER_API_BASE_URL}/v1/endpoints/zdr`;
 export const OPENROUTER_SYSTEM_ONE_URL = `${OPENROUTER_API_BASE_URL}/v1/systemone`;
+const OPENAI_DECISIONS_TIMEOUT_MS = 10_000;
+const OPENAI_EXPLICIT_CACHE_MODE = "explicit";
+const OPENAI_DECISIONS_URL = "https://api.openai.com/v1/decisions";
 const OPENROUTER_ZDR_CACHE_FILE = "openrouter-zdr.json";
 const OPENROUTER_ZDR_CACHE_INTERVAL_MS = 24 * 60 * 60 * 1000;
 
@@ -381,6 +384,116 @@ function clampEffort(efforts: string[], selectedEffort: string): string {
   return efforts[Math.floor(efforts.length / 2)] ?? efforts[0];
 }
 
+type JevRequest = Parameters<JevClient["systemOne"]>[0];
+type JevQuestion = JevRequest["questions"][keyof JevRequest["questions"]];
+
+function openAIQuestion(name: string, question: JevQuestion) {
+  if (question.type !== "choice")
+    return { type: "predicate", name, instructions: question.instructions };
+  return {
+    type: "choice",
+    name,
+    instructions: question.instructions,
+    choices: Object.entries(question.criteria).map(([value, description]) => ({
+      value,
+      description,
+    })),
+  };
+}
+
+function openAIRequestBody(request: JevRequest, zdr: boolean) {
+  const body = {
+    model: request.model,
+    input: JSON.stringify(request.state),
+    questions: Object.entries(request.questions).map(([name, question]) =>
+      openAIQuestion(name, question),
+    ),
+  };
+  if (!zdr) return body;
+  return {
+    ...body,
+    prompt_cache_options: { mode: OPENAI_EXPLICIT_CACHE_MODE },
+  };
+}
+
+function openAIChoice(
+  value: unknown,
+  name: string,
+  question: JevRequest["questions"]["model"],
+) {
+  const answer = record(value);
+  if (answer?.type !== "choice") throw invalidJevReply(name);
+  if (!Array.isArray(answer.probabilities)) throw invalidJevReply(name);
+  const probabilities = Object.fromEntries(
+    answer.probabilities.map((entry: unknown) => {
+      const probability = record(entry);
+      if (typeof probability?.value !== "string") throw invalidJevReply(name);
+      return [probability.value, jevProbability(probability.probability, name)];
+    }),
+  );
+  if (typeof answer.choice !== "string") throw invalidJevReply(name);
+  if (!(answer.choice in question.criteria)) throw invalidJevReply(name);
+  const hasExpectedCount =
+    answer.probabilities.length === Object.keys(question.criteria).length;
+  const hasEveryChoice = Object.keys(question.criteria).every(
+    (value) => probabilities[value] !== undefined,
+  );
+  if (!hasExpectedCount || !hasEveryChoice) throw invalidJevReply(name);
+  return {
+    choice: answer.choice,
+    confidence: jevProbability(answer.confidence, name),
+    probabilities,
+  };
+}
+
+function openAIPredicate(value: unknown, name: string) {
+  const answer = record(value);
+  if (answer?.type !== "predicate") throw invalidJevReply(name);
+  return { noul: jevProbability(answer.probability, name) };
+}
+
+function openAIJevReply(payload: unknown, questions: JevRequest["questions"]) {
+  const reply = record(payload);
+  if (!Array.isArray(reply?.answers)) throw invalidJevReply("answers");
+  const reportedAnswers = reply.answers;
+  const answers = Object.fromEntries(
+    Object.entries(questions).map(([name, question]) => {
+      const answer = reportedAnswers.find(
+        (value: unknown) => record(value)?.name === name,
+      );
+      if (answer === undefined) throw invalidJevReply(name);
+      if (question.type === "choice")
+        return [name, openAIChoice(answer, name, question)];
+      return [name, openAIPredicate(answer, name)];
+    }),
+  );
+  return { model: reply.model, answers };
+}
+
+async function requestOpenAI({
+  request,
+  apiKey,
+  zdr,
+  fetch,
+}: {
+  request: JevRequest;
+  apiKey: string;
+  zdr: boolean;
+  fetch: NonNullable<RouteDeps["fetch"]>;
+}) {
+  const response = await fetch(OPENAI_DECISIONS_URL, {
+    method: "POST",
+    signal: AbortSignal.timeout(OPENAI_DECISIONS_TIMEOUT_MS),
+    headers: {
+      Authorization: `Bearer ${apiKey}`,
+      "Content-Type": "application/json",
+    },
+    body: JSON.stringify(openAIRequestBody(request, zdr)),
+  });
+  if (!response.ok) throw new Error(`Jev request failed: ${response.status}`);
+  return openAIJevReply(await response.json(), request.questions);
+}
+
 export function defaultRouteDeps(
   config: Config,
   fetch: (
@@ -421,6 +534,8 @@ export function defaultRouteDeps(
           throw new Error("Invalid Jev response");
         return payload;
       }
+      if (config.jev.provider === "openai")
+        return requestOpenAI({ request, apiKey, zdr: config.jev.zdr, fetch });
       const client = new TypeSafeClient({
         apiKey,
         ...(config.jev.provider === "openrouter"

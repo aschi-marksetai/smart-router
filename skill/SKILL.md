@@ -7,6 +7,10 @@ description: Delegate a task to whichever coding-agent harness and model fits it
 
 Use this when you delegate work; inside T3 Code, follow the section below. It picks the harness and model from the user's routing preferences and current quota, runs the task, and hands back a session you can continue.
 
+## Routing provider
+
+Routing uses the shared CLI configuration for every harness, including Codex. To call OpenAI directly, set `jev` to `{ "provider": "openai", "zdr": true }` and export `OPENAI_API_KEY` in the CLI environment. `jev.apiKeyEnv` overrides the variable; `jev.model` defaults to `gpt-6-luna` (no dated snapshot currently documented). The [Decisions API](https://developers.openai.com/api/docs/guides/decisions) adapter preserves the existing route and record fields. With `zdr`, prompt caching is disabled; true zero data retention requires an eligible OpenAI organization setting. Run `smart-router doctor` to check the key and retention note.
+
 ## Inside T3 Code
 
 When T3's `delegate_task` is available, use it instead of `spawn`:

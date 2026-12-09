@@ -229,7 +229,7 @@ test("skips disabled harnesses", () => {
   expect(buildCandidates(config, detection)).toEqual([]);
 });
 
-for (const provider of ["openrouter", "typesafe"] as const) {
+for (const provider of ["openrouter", "typesafe", "openai"] as const) {
   test(`reports the ${provider} Jev key name and status without its value`, async () => {
     const keyEnv = "SMART_ROUTER_TEST_JEV_KEY";
     const previousKey = process.env[keyEnv];
@@ -242,7 +242,13 @@ for (const provider of ["openrouter", "typesafe"] as const) {
       for (const key of [undefined, "", "secret-jev-test-key"]) {
         restoreEnvironmentVariable(keyEnv, key);
         const result = await doctor(config, { enumerate: async () => [] });
-        expect(result.jev).toEqual({ provider, keyEnv, keySet: Boolean(key) });
+        expect(result.jev).toMatchObject({
+          provider,
+          keyEnv,
+          keySet: Boolean(key),
+        });
+        if (provider === "openai")
+          expect(result.jev.retention).toContain("organization setting");
         expect(JSON.stringify(result)).not.toContain("secret-jev-test-key");
       }
     } finally {

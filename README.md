@@ -38,7 +38,11 @@ smart-router send <handle> "run the tests and fix failures"
 | `guard subagent`            | Decide whether a native subagent call may run (used by the hooks)             |
 | `quota`                     | Show subscription quota, pace gaps and model windows                          |
 
-Config lives in `~/.config/smart-router` (override with `SMART_ROUTER_CONFIG_DIR`); sessions live in `~/.local/state/smart-router`. Jev can route through OpenRouter by setting `jev.provider` to `openrouter` and `jev.apiKeyEnv` to `OPENROUTER_API_KEY`. Set `jev.zdr` to require zero data retention for Jev routing calls.
+Config lives in `~/.config/smart-router` (override with `SMART_ROUTER_CONFIG_DIR`); sessions live in `~/.local/state/smart-router`. Jev can route through OpenRouter by setting `jev.provider` to `openrouter` and `jev.apiKeyEnv` to `OPENROUTER_API_KEY`. Set `jev.zdr` to require zero data retention for OpenRouter routing calls.
+
+For direct OpenAI routing, set `jev` to `{ "provider": "openai", "zdr": true }` and export `OPENAI_API_KEY`. The default model is `gpt-6-luna`; OpenAI currently publishes no dated snapshot for it. `jev.apiKeyEnv` can override the key variable. The adapter calls [Decisions](https://developers.openai.com/api/docs/guides/decisions) directly, translating the shared routing state and questions into typed choice and predicate questions. With `zdr`, it disables prompt caching using `prompt_cache_options: { "mode": "explicit" }` without breakpoints. True OpenAI zero data retention requires an eligible organization setting; there is no per-request ZDR or `store` control on Decisions. See [OpenAI data controls](https://developers.openai.com/api/docs/guides/your-data).
+
+All entry points share this configuration: the CLI, OpenClaw plugin, T3 `route --launch` / `attach`, Claude Code plugin, and Codex skill. Set the key in the environment of the CLI process used by each integration.
 
 OpenClaw host integration: [smart-router plugin](integrations/openclaw/README.md).
 
@@ -78,7 +82,7 @@ Jev judges which model fits a task. Quota is enforced in code, because advice in
 
 Quota comes from one cache, `quota-cache.json` in the state directory. Routes and pins accept a reading up to 60 seconds old and the guard up to 5 minutes, so a burst of spawns makes one `codexbar` call. The age used is recorded as `inputs.quotaAgeMs`.
 
-The default `jev.model` is a pinned release (`jev-1.14.0` on TypeSafe, `typesafe/jev-1.14-20261014` on OpenRouter) so routing does not change when `jev-latest` moves.
+The default `jev.model` is a pinned release (`jev-1.14.0` on TypeSafe, `typesafe/jev-1.14-20261014` on OpenRouter) so routing does not change when `jev-latest` moves. OpenAI uses `gpt-6-luna` because no dated snapshot is currently documented.
 
 ## Retry, rate, stats
 

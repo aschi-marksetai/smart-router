@@ -1,5 +1,6 @@
 import { DEFAULT_PACE_TILT, type Config, type HarnessName } from "./config.ts";
 import type { ModelWindow, QuotaSnapshot } from "./quota.ts";
+import { resetBalance, resetWarnings } from "./resets.ts";
 
 // A pool this many points over pace, next to another with this much reserve, counts as out of balance.
 export const PACE_IMBALANCE_THRESHOLD = 10;
@@ -85,7 +86,7 @@ export function paceGapFor(
   const pool = quota?.[candidate.harness];
   if (!pool) return 0;
   return Math.min(
-    pool.paceGap,
+    resetBalance(pool).adjustedPaceGap,
     ...modelWindowsFor(candidate, quota).map(({ paceGap }) => paceGap),
   );
 }
@@ -136,7 +137,10 @@ export function fallbackCandidate<Candidate extends BalancedCandidate>(
 ): Candidate {
   const eligibleDefault = candidates.find(({ id }) => id === defaultModelId);
   if (eligibleDefault) return eligibleDefault;
-  const poolGap = ({ harness }: Candidate) => quota?.[harness]?.paceGap ?? 0;
+  const poolGap = ({ harness }: Candidate) => {
+    const pool = quota?.[harness];
+    return pool ? resetBalance(pool).adjustedPaceGap : 0;
+  };
   return candidates.reduce((best, candidate) =>
     poolGap(candidate) > poolGap(best) ? candidate : best,
   );
@@ -146,12 +150,19 @@ export function poolImbalance(
   harness: HarnessName,
   quota: QuotaSnapshot | null,
   enabledHarnesses: HarnessName[],
+  now = Date.now(),
 ): PoolImbalance | null {
-  const guardedGap = quota?.[harness]?.paceGap;
+  const guardedPool = quota?.[harness];
+  const guardedGap = guardedPool
+    ? resetBalance(guardedPool, now).adjustedPaceGap
+    : undefined;
   if (guardedGap === undefined || guardedGap >= -PACE_IMBALANCE_THRESHOLD)
     return null;
   for (const otherHarness of enabledHarnesses) {
-    const otherGap = quota?.[otherHarness]?.paceGap;
+    const otherPool = quota?.[otherHarness];
+    const otherGap = otherPool
+      ? resetBalance(otherPool, now).adjustedPaceGap
+      : undefined;
     if (
       otherHarness !== harness &&
       otherGap !== undefined &&
@@ -173,7 +184,7 @@ export function pinWarnings(
   quota: QuotaSnapshot | null,
   config: Config,
 ): string[] {
-  const warnings: string[] = [];
+  const warnings = resetWarnings(quota);
   const limitReason = quotaLimitReason(candidate, quota, config.rules);
   if (limitReason)
     warnings.push(`${candidate.id} is over its quota cutoff: ${limitReason}`);
@@ -192,14 +203,16 @@ export function pinWarnings(
 export function paceSummary(quota: QuotaSnapshot | null): string {
   return (Object.keys(quota ?? {}) as HarnessName[])
     .flatMap((harness) => {
-      const gap = quota?.[harness]?.paceGap;
-      if (gap === undefined) return [];
+      const pool = quota?.[harness];
+      if (!pool) return [];
+      const { adjustedPaceGap: gap, resetAdjusted } = resetBalance(pool);
+      const label = `${POOL_NAMES[harness]}${resetAdjusted ? " (reset-adjusted)" : ""}`;
       const points = Math.round(Math.abs(gap));
-      if (points === 0) return [`${POOL_NAMES[harness]} on pace`];
+      if (points === 0) return [`${label} on pace`];
       return [
         gap < 0
-          ? `${POOL_NAMES[harness]} ${points} pts over pace`
-          : `${POOL_NAMES[harness]} ${points} in reserve`,
+          ? `${label} ${points} pts over pace`
+          : `${label} ${points} in reserve`,
       ];
     })
     .join(", ");

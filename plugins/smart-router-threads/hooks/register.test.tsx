@@ -901,3 +901,26 @@ test("pool balance validates CLI numbers and shows reserve or deficit", () => {
   expect(() => poolBalance({ claude: {} })).toThrow();
   expect(() => poolBalance(null)).toThrow();
 });
+
+test("pool balance shows CLI reset-adjusted reserve, inventory and guidance", () => {
+  const text = poolBalance({
+    claude: {
+      weeklyUsedPercent: 53,
+      paceGap: 17,
+      resetInventory:
+        "1 resets; Expires Dec 10; coverage unknown; observed today",
+    },
+    codex: {
+      weeklyUsedPercent: 90,
+      paceGap: -60,
+      adjustedPaceGap: -37.5,
+      resetAdjusted: true,
+      resetInventory:
+        "2 resets; next expiry tomorrow; weekly coverage; observed today",
+      resetWarnings: ["Consider redeeming manually"],
+    },
+  });
+  expect(text).toContain("-37 reserve; reset-adjusted");
+  expect(text).toContain("1 resets; Expires Dec 10; coverage unknown");
+  expect(text).toContain("WARNING: Consider redeeming manually");
+});

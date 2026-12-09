@@ -100,6 +100,8 @@ Use `smart-router sessions` to list your sessions (`--all` includes other owners
 
 `smart-router route "<prompt>"` shows the decision without running anything, as the full route record: Jev's probabilities, the pace weights, every excluded candidate with its reason, and the shadow picks of the other policies. `smart-router doctor` lists the harnesses and candidate models the router can see, and `smart-router quota` shows each pool's usage, its pace gap (positive is reserve) and any model-specific windows. If either reports no candidates, ask the user to run `smart-router init`.
 
+Reset inventories show counts, next expiry, coverage and observation time. `adjustedPaceGap` is the weekly gap used by routing, the guard and stats; `resetAdjusted` marks a Codex weekly window shortened to the earliest usable reset expiry before refresh. The 95% cutoffs still apply. Claude shows its count and expiry text with coverage unknown and never changes the gap. Route summaries, guard decisions and stats warn at 90% weekly usage with a usable covering reset or within 24 hours of a usable reset’s expiry. The guard shows reset guidance only for the pool the subagent spends. Tell the user how many resets remain and the next expiry. Redemption is manual; smart-router never redeems, triggers or buys resets. OpenClaw and T3 launches carry the same reasons and warnings.
+
 ### Waiting for detached work
 
 Codex delegates must run long work in the foreground: background processes are stopped when the command that started them ends.

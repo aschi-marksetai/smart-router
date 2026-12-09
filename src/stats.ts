@@ -10,6 +10,7 @@ import {
   type SessionOutcome,
 } from "./outcomes.ts";
 import { listCostUsd, type PricingCatalog } from "./pricing.ts";
+import { resetBalance, type ResetBalance } from "./resets.ts";
 import type { QuotaSnapshot } from "./quota.ts";
 import { isRouteRecord, type RouteRecord, type RouteShadow } from "./route.ts";
 import type { Session } from "./sessions.ts";
@@ -93,12 +94,13 @@ export type StatsReport = {
   unpricedSessions: number;
   pools: Record<
     string,
-    GroupStats & {
-      sessionSharePercent: number | null;
-      costSharePercent: number | null;
-      weeklyUsedPercent: number | null;
-      paceGap: number | null;
-    }
+    GroupStats &
+      Partial<ResetBalance> & {
+        sessionSharePercent: number | null;
+        costSharePercent: number | null;
+        weeklyUsedPercent: number | null;
+        paceGap: number | null;
+      }
   >;
   pickSources: {
     routed: number;
@@ -508,6 +510,7 @@ export function statsReport(input: {
   pinWarnings: Record<string, unknown>[];
   guardDecisions: Record<string, unknown>[];
   externalCostUsd: Partial<Record<HarnessName, number | null>>;
+  now?: number;
 }): StatsReport {
   const { entries, window, quota } = input;
   const cost = totalCost(entries);
@@ -546,6 +549,7 @@ export function statsReport(input: {
       [...poolNames].map((pool) => {
         const group = byPool.get(pool) ?? [];
         const usage = quota?.[pool as HarnessName];
+        const balance = usage ? resetBalance(usage, input.now) : undefined;
         return [
           pool,
           {
@@ -553,7 +557,8 @@ export function statsReport(input: {
             sessionSharePercent: percent(group.length, entries.length),
             costSharePercent: percent(totalCost(group), cost),
             weeklyUsedPercent: usage?.weeklyUsedPercent ?? null,
-            paceGap: usage?.paceGap ?? null,
+            ...balance,
+            paceGap: balance?.adjustedPaceGap ?? null,
           },
         ];
       }),
@@ -733,7 +738,7 @@ export function formatStats(report: StatsReport): string {
     "Pools",
     ...Object.entries(report.pools).map(
       ([pool, stats]) =>
-        `  ${pool}: ${shown(stats.sessionSharePercent)} of sessions, ${shown(stats.costSharePercent)} of cost (${costText(stats)}); weekly used ${shown(stats.weeklyUsedPercent)}, pace gap ${shown(stats.paceGap, " pts")}`,
+        `  ${pool}: ${shown(stats.sessionSharePercent)} of sessions, ${shown(stats.costSharePercent)} of cost (${costText(stats)}); weekly used ${shown(stats.weeklyUsedPercent)}, pace gap ${shown(stats.paceGap, " pts")}${stats.resetAdjusted ? " (reset-adjusted)" : ""}${stats.resetInventory ? `; ${stats.resetInventory}` : ""}${stats.resetWarnings?.length ? `; WARNING: ${stats.resetWarnings.join(" ")}` : ""}`,
     ),
     "Pick sources",
     `  routed ${sources.routed}, pinned ${sources.pinned}, fallback ${sources.fallback}, refusal fallback ${sources.refusalFallback}, unrecorded ${sources.unrecorded}`,

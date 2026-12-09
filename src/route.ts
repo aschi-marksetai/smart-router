@@ -14,6 +14,7 @@ import {
   type RoutingConstraints,
 } from "./roles.ts";
 import { createHash, randomUUID } from "node:crypto";
+import { resetAwareQuota, resetWarnings } from "./resets.ts";
 import { readFile, mkdir, rename, rm, stat, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { choice, noul, TypeSafeClient } from "@typesafe-ai/sdk";
@@ -792,7 +793,12 @@ async function readQuota(config: Config, deps: RouteDeps): Promise<QuotaRead> {
       quotaLatencyMs,
       quotaAgeMs: null,
     };
-  return { quota, quotaError: null, quotaLatencyMs, quotaAgeMs: ageMs };
+  return {
+    quota: resetAwareQuota(quota),
+    quotaError: null,
+    quotaLatencyMs,
+    quotaAgeMs: ageMs,
+  };
 }
 
 function isOpenRouterCandidate({ harness, model }: RouteCandidate): boolean {
@@ -1318,6 +1324,7 @@ export async function route(
           `Judgments: ${answers.judgments?.difficulty}, taste ${answers.judgments?.needsTaste.toFixed(2)} picked ${picked.id}`,
         `Jev: ${topProbabilities(answers.model.probabilities)}`,
         paceSummary(quota),
+        ...resetWarnings(quota),
         tiltChanged && `tilt changed pick from ${weighted.untiltedPick}`,
         lowConfidence &&
           `low confidence ${answers.model.confidence.toFixed(2)} (floor ${confidenceFloor.toFixed(2)})`,
@@ -1338,7 +1345,11 @@ export async function route(
       lowConfidence,
       limitsRelaxed: limits.limitsRelaxed || judgmentLimitsRelaxed,
       policyRelaxed,
-      warnings: [...policyWarnings, ...spreadWarningsFor(picked)],
+      warnings: [
+        ...policyWarnings,
+        ...resetWarnings(quota),
+        ...spreadWarningsFor(picked),
+      ],
       inputs: {
         ...inputs,
         ...pickMixInputs(config, pickWithEffort(picked)),
@@ -1379,6 +1390,7 @@ export async function route(
       reason: joinReason([
         `fallback to ${fallback.id}: ${error instanceof Error ? error.message : String(error)}`,
         paceSummary(quota),
+        ...resetWarnings(quota),
         ...notices,
       ]),
       fellBack: true,
@@ -1391,7 +1403,7 @@ export async function route(
       weightedScores: {},
       tiltChanged: false,
       lowConfidence: false,
-      warnings: spreadWarningsFor(fallback),
+      warnings: [...resetWarnings(quota), ...spreadWarningsFor(fallback)],
       inputs: {
         ...inputs,
         ...pickMixInputs(config, fallbackPick),

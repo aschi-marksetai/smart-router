@@ -4,6 +4,7 @@ import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import type { Config, HarnessName } from "./config.ts";
 import { stateDir } from "./paths.ts";
+import { resetBalance, resetAwareQuota, type ResetBalance } from "./resets.ts";
 
 const CODEXBAR_BINARY = "codexbar";
 const QUOTA_CACHE_FILE = "quota-cache.json";
@@ -28,7 +29,15 @@ export type ModelWindow = {
   paceGap: number;
   models: string[];
 };
-export type QuotaProvider = {
+export type ResetInventory = {
+  available: number;
+  credits: { expiresAt: string; coverage: "weekly" | "unknown" }[];
+  expiryText: string | null;
+  observedAt: string;
+};
+export type QuotaProvider = Partial<ResetBalance> & {
+  resets?: ResetInventory;
+  weeklyWindowMinutes?: number;
   weeklyUsedPercent: number;
   weeklyResetsAt: string;
   fiveHourUsedPercent: number | null;
@@ -103,6 +112,69 @@ function modelWindow(entry: unknown, now: number): ModelWindow | null {
   };
 }
 
+function parseResetCredit(credit: unknown): ResetInventory["credits"] {
+  if (!isRecord(credit)) return [];
+  if (credit.status !== "available") return [];
+  const expiresAt = credit.expires_at;
+  if (typeof expiresAt !== "string") return [];
+  if (!Number.isFinite(Date.parse(expiresAt))) return [];
+  const coversWeekly =
+    credit.reset_type === "codex_rate_limits" && credit.title === "Full reset";
+  return [{ expiresAt, coverage: coversWeekly ? "weekly" : "unknown" }];
+}
+
+function claudeResetRow(
+  details: unknown,
+): Pick<ResetInventory, "available" | "expiryText"> | undefined {
+  if (!Array.isArray(details)) return undefined;
+  for (const section of details) {
+    if (!isRecord(section)) continue;
+    if (!Array.isArray(section.rows)) continue;
+    for (const row of section.rows) {
+      if (!isRecord(row)) continue;
+      const isResetRow = row.label === "Limit Reset Credits";
+      if (!isResetRow) continue;
+      if (typeof row.value !== "string") continue;
+      const count = /^(\d+) available$/.exec(row.value);
+      if (!count) continue;
+      return {
+        available: Number(count[1]),
+        expiryText:
+          typeof row.secondaryValue === "string" ? row.secondaryValue : null,
+      };
+    }
+  }
+  return undefined;
+}
+
+function resetInventory(
+  payload: Record<string, unknown>,
+  usage: Record<string, unknown>,
+  now: number,
+): ResetInventory | undefined {
+  const summary = payload.resetCredits;
+  const available = isRecord(summary) ? summary.available : undefined;
+  const hasCount =
+    typeof available === "number" &&
+    Number.isInteger(available) &&
+    available >= 0;
+  const observedAt = new Date(now).toISOString();
+  if (hasCount) {
+    const details = usage.codexResetCredits;
+    const candidateCredits = isRecord(details) ? details.credits : undefined;
+    const credits = Array.isArray(candidateCredits) ? candidateCredits : [];
+    return {
+      available,
+      credits: credits.flatMap(parseResetCredit),
+      expiryText: null,
+      observedAt,
+    };
+  }
+  const row = claudeResetRow(usage.details);
+  if (!row) return undefined;
+  return { ...row, credits: [], observedAt };
+}
+
 export function normalizeCodexbar(
   payload: unknown,
   now: number = Date.now(),
@@ -133,7 +205,12 @@ export function normalizeCodexbar(
   const extraRateWindows = Array.isArray(usage.extraRateWindows)
     ? usage.extraRateWindows
     : [];
-  return {
+  const pool: QuotaProvider = {
+    weeklyWindowMinutes:
+      typeof secondary.windowMinutes === "number" && secondary.windowMinutes > 0
+        ? secondary.windowMinutes
+        : WEEKLY_WINDOW_MINUTES,
+    resets: resetInventory(providerPayload, usage, now),
     weeklyUsedPercent,
     weeklyResetsAt,
     fiveHourUsedPercent,
@@ -152,6 +229,7 @@ export function normalizeCodexbar(
       return window ? [window] : [];
     }),
   };
+  return { ...pool, ...resetBalance(pool, now) };
 }
 
 export async function runCodexbar(
@@ -236,7 +314,10 @@ export async function readCachedQuota(
     ) {
       const ageMs = now - cached.fetchedAt;
       if (ageMs >= 0 && ageMs <= maxAgeMs)
-        return { quota: cached.quota as QuotaSnapshot, ageMs };
+        return {
+          quota: resetAwareQuota(cached.quota as QuotaSnapshot, now),
+          ageMs,
+        };
     }
   } catch {}
   const quota = await (deps.getQuota ?? getQuota)(config);

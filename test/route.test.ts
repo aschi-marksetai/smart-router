@@ -33,6 +33,8 @@ import {
   OPENROUTER_SYSTEM_ONE_URL,
   OPENROUTER_ZDR_URL,
   routeQuestions,
+  isRouteRecord,
+  routeSummary,
 } from "../src/route.ts";
 
 const detection: DoctorResult = {
@@ -2605,3 +2607,63 @@ test.each(["error", "malformed", "ineligible"])(
     expect(retry.inputs.challengerError).toBe(false);
   },
 );
+test("reset-aware routes preserve inventory and adjusted gaps in routed, fallback and pinned records", async () => {
+  const now = Date.now();
+  const day = 24 * 60 * 60 * 1_000;
+  const codex: QuotaProvider = {
+    ...pool(90, -60),
+    weeklyWindowMinutes: 7 * 24 * 60,
+    weeklyResetsAt: new Date(now + 4 * day).toISOString(),
+    resets: {
+      available: 2,
+      credits: [
+        { expiresAt: new Date(now + day).toISOString(), coverage: "weekly" },
+      ],
+      expiryText: null,
+      observedAt: new Date(now).toISOString(),
+    },
+  };
+  const quotaDeps = deps({
+    getQuota: async () => ({
+      quota: { codex, claude: pool(20, 30) },
+      ageMs: 0,
+    }),
+  });
+  const routed = record(await route("task", {}, quotaDeps));
+  const fallback = record(
+    await route(
+      "task",
+      {},
+      {
+        ...quotaDeps,
+        client: {
+          systemOne: async () => {
+            throw new Error("unavailable");
+          },
+        },
+      },
+    ),
+  );
+  const pinned = await pinnedRoute(config.models[1], "high", {}, quotaDeps);
+  for (const result of [routed, fallback, pinned]) {
+    expect(result.warnings.join(" ")).toContain("2 resets left");
+    expect(routeSummary(result)?.reason).toContain("next expires");
+    expect(result.inputs.quota?.codex).toMatchObject({
+      resets: { available: 2 },
+      adjustedPaceGap: -37.5,
+      resetAdjusted: true,
+    });
+    expect(isRouteRecord(JSON.parse(JSON.stringify(result)))).toBe(true);
+  }
+  expect(routed.reason).toContain(
+    `router incumbent: ${config.jev.provider}/${config.jev.model}`,
+  );
+  expect(routed.weights["codex:terra"]).toBeCloseTo(Math.exp(-0.375));
+  const legacy = {
+    ...routed,
+    inputs: { ...routed.inputs, quota: { codex: pool(90, -60) } },
+  };
+  expect(routeSummary(JSON.parse(JSON.stringify(legacy)))?.pick).toBe(
+    routed.pick,
+  );
+});

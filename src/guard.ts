@@ -1,3 +1,4 @@
+import { resetWarnings } from "./resets.ts";
 import { appendAuditLine } from "./audit-log.ts";
 import { enabledHarnesses, poolImbalance } from "./balance.ts";
 import {
@@ -57,13 +58,23 @@ async function verdict(input: GuardInput, deps: GuardDeps): Promise<Verdict> {
     input.harness as HarnessName,
     quota,
     enabledHarnesses(config),
+    deps.now(),
   );
-  if (!imbalance) return allow("pools in balance");
+  const harness = input.harness as HarnessName;
+  const warnings = resetWarnings(
+    { [harness]: quota[harness] },
+    deps.now(),
+  ).join(" ");
+  if (!imbalance) {
+    if (warnings)
+      return { decision: "warn", message: warnings, reason: "reset guidance" };
+    return allow("pools in balance");
+  }
   const overPace = Math.round(-imbalance.guardedGap);
   const reserve = Math.round(imbalance.otherGap);
   return {
     decision: mode === NATIVE_SUBAGENT_GUARD_BLOCK ? "deny" : "warn",
-    message: `${input.harness} is ${overPace} pts over its weekly pace while ${imbalance.otherHarness} has ${reserve} in reserve, and a native subagent would spend more of ${input.harness}. Delegate through smart-router instead: \`smart-router spawn "<task>" --cwd <repo>\`, or inside T3 \`smart-router route "<task>" --launch --cwd <repo>\` followed by delegate_task.`,
+    message: `${input.harness} is ${overPace} pts over its weekly pace while ${imbalance.otherHarness} has ${reserve} in reserve, and a native subagent would spend more of ${input.harness}. Delegate through smart-router instead: \`smart-router spawn "<task>" --cwd <repo>\`, or inside T3 \`smart-router route "<task>" --launch --cwd <repo>\` followed by delegate_task.${warnings ? ` ${warnings}` : ""}`,
     reason: "guarded pool over pace while another has reserve",
     guardedGap: imbalance.guardedGap,
     otherGap: imbalance.otherGap,

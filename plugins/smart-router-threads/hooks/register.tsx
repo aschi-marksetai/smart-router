@@ -529,11 +529,11 @@ export function poolBalance(value: unknown): string {
     .map((harness) => {
       const pool = object(quota[harness]);
       const used = optionalNumber(pool.weeklyUsedPercent);
-      const gap = optionalNumber(pool.paceGap);
+      const gap = optionalNumber(pool.adjustedPaceGap ?? pool.paceGap);
       if (used === undefined || gap === undefined)
         throw new Error("Invalid quota");
       const reserve = Math.round(gap);
-      return `${harness === "claude" ? "Claude" : "Codex"} ${Math.round(used)}% (${reserve >= 0 ? "+" : ""}${reserve} reserve)`;
+      return `${harness === "claude" ? "Claude" : "Codex"} ${Math.round(used)}% (${reserve >= 0 ? "+" : ""}${reserve} reserve${pool.resetAdjusted === true ? "; reset-adjusted" : ""})${typeof pool.resetInventory === "string" ? `; ${pool.resetInventory}` : ""}${Array.isArray(pool.resetWarnings) && pool.resetWarnings.length ? `; WARNING: ${pool.resetWarnings.map(requiredString).join(" ")}` : ""}`;
     })
     .join(" · ");
 }

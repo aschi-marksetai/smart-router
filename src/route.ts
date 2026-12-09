@@ -126,6 +126,7 @@ export type RouteOptions = RoutingConstraints & {
   confinedCodexAvailable?: boolean;
   confinedCodexFailure?: string;
   appendSystemPromptFile?: string;
+  router?: RouterAssignment | null;
   previousAttempt?: PreviousAttempt;
   strongerThan?: { modelId: string; effort: string };
 };
@@ -182,14 +183,28 @@ type JevAnswers = {
 };
 export type JevClient = {
   // The reply is validated by parseJevReply, so a client may return anything.
-  systemOne(request: {
-    state: RouteState;
-    model: string;
-    questions: ReturnType<typeof routeQuestions>;
-  }): Promise<unknown>;
+  systemOne(
+    request: {
+      state: RouteState;
+      model: string;
+      questions: ReturnType<typeof routeQuestions>;
+    },
+    router?: Config["jev"],
+  ): Promise<unknown>;
 };
 export type RouteKind = "routed" | "pinned" | "fallback" | "refusal_fallback";
+export type RouterAssignment = {
+  arm: "incumbent" | "challenger";
+  config: Config["jev"];
+  incumbent: Config["jev"];
+  challengerError: boolean;
+};
 export type RouteInputs = {
+  challengerError?: boolean;
+  jevProvider?: Config["jev"]["provider"];
+  routerCostUsd?: number | null;
+  defaultPick?: string | null;
+  cheaperThanDefault?: boolean;
   hint: string | null;
   quota: QuotaSnapshot | null;
   preferencesSha256: string | null;
@@ -202,6 +217,7 @@ export type RouteInputs = {
 };
 export type RouteRecord = {
   constraints?: RoutingConstraints;
+  router?: RouterAssignment;
   version: typeof ROUTE_RECORD_VERSION;
   kind: RouteKind;
   pick: string;
@@ -502,14 +518,14 @@ export function defaultRouteDeps(
   ) => Promise<Response> = globalThis.fetch,
 ): RouteDeps {
   const lazyClient: JevClient = {
-    systemOne: async (request) => {
-      const keyEnv = jevApiKeyEnv(config);
+    systemOne: async (request, router = config.jev) => {
+      const keyEnv = jevApiKeyEnv({ ...config, jev: router });
       const apiKey = process.env[keyEnv];
       if (!apiKey)
         throw new Error(
-          `${keyEnv} is not set (needed by jev.provider=${config.jev.provider}; checked the environment and the smart-router .env files)`,
+          `${keyEnv} is not set (needed by jev.provider=${router.provider}; checked the environment and the smart-router .env files)`,
         );
-      if (config.jev.provider === "openrouter" && config.jev.zdr) {
+      if (router.provider === "openrouter" && router.zdr) {
         const response = await fetch(OPENROUTER_SYSTEM_ONE_URL, {
           method: "POST",
           headers: {
@@ -534,11 +550,11 @@ export function defaultRouteDeps(
           throw new Error("Invalid Jev response");
         return payload;
       }
-      if (config.jev.provider === "openai")
-        return requestOpenAI({ request, apiKey, zdr: config.jev.zdr, fetch });
+      if (router.provider === "openai")
+        return requestOpenAI({ request, apiKey, zdr: router.zdr, fetch });
       const client = new TypeSafeClient({
         apiKey,
-        ...(config.jev.provider === "openrouter"
+        ...(router.provider === "openrouter"
           ? { baseURL: OPENROUTER_API_BASE_URL }
           : {}),
       });
@@ -703,6 +719,34 @@ export function parseJevReply(payload: unknown): JevAnswers {
     needsFullAccess: noul("needsFullAccess"),
     servedModel: typeof reply?.model === "string" ? reply.model : null,
     judgments: jevJudgments(answers),
+  };
+}
+
+function reportedRouterCost(
+  reply: Record<string, unknown> | undefined,
+): number | null {
+  const cost = record(reply?.usage)?.cost;
+  return typeof cost === "number" && Number.isFinite(cost) && cost >= 0
+    ? cost
+    : null;
+}
+
+function pickMixInputs(config: Config, pick: string) {
+  const [modelId, effort] = pick.split("@");
+  const defaultTier = config.models.find(
+    ({ id }) => id === config.defaultModelId,
+  )?.tier;
+  const pickedTier = config.models.find(({ id }) => id === modelId)?.tier;
+  return {
+    defaultPick: config.defaultModelId
+      ? `${config.defaultModelId}@${config.defaultEffort}`
+      : null,
+    cheaperThanDefault:
+      (EFFORT_ORDER.includes(effort) &&
+        isStrongerEffort(config.defaultEffort, effort)) ||
+      (pickedTier !== undefined &&
+        defaultTier !== undefined &&
+        pickedTier < defaultTier),
   };
 }
 
@@ -902,6 +946,30 @@ export function routeSummary(value: unknown): RouteSummary | undefined {
 
 export function isRouteRecord(value: unknown): value is RouteRecord {
   return record(value)?.version === ROUTE_RECORD_VERSION;
+}
+
+function assignRouter(
+  config: Config,
+  options: RouteOptions,
+  random: () => number,
+): RouterAssignment {
+  if (options.router) return structuredClone(options.router);
+  const incumbent: RouterAssignment = {
+    arm: "incumbent",
+    config: config.jev,
+    incumbent: config.jev,
+    challengerError: false,
+  };
+  if (options.router === null) return structuredClone(incumbent);
+  const challenger = config.challenger;
+  if (!challenger || challenger.share === 0) return structuredClone(incumbent);
+  const { share, ...routerConfig } = challenger;
+  if (random() >= share) return structuredClone(incumbent);
+  return structuredClone({
+    ...incumbent,
+    arm: "challenger",
+    config: routerConfig,
+  });
 }
 
 export async function route(
@@ -1116,7 +1184,9 @@ export async function route(
       `no quota reading for ${providersWithoutQuota.join(", ")}; its limits and pace tilt skipped`,
     options.confinedCodexFailure,
   ];
+  const router = assignRouter(config, options, deps.random);
   const base = {
+    router,
     version: ROUTE_RECORD_VERSION,
     constraints,
     candidates: candidates.map(({ id }) => id),
@@ -1128,24 +1198,55 @@ export async function route(
   const policy = config.rules.policy ?? ROUTE_POLICY_JEV;
   const preferencesSha256 = sha256Of(preferences);
   await deps.savePreferences(preferencesSha256, preferences);
-  const inputs = {
+  let routingConfig = router.challengerError ? router.incumbent : router.config;
+  const inputs: Omit<RouteInputs, "jevServedModel" | "routingLatencyMs"> = {
     hint: state.hint,
     quota,
     preferencesSha256,
-    jevModel: config.jev.model,
+    jevModel: routingConfig.model,
+    jevProvider: routingConfig.provider,
+    routerCostUsd: null,
+    challengerError: false,
     quotaLatencyMs: quotaRead.quotaLatencyMs,
     quotaAgeMs: quotaRead.quotaAgeMs,
   };
   const jevStartedAt = performance.now();
   const routingLatency = () => Math.round(performance.now() - jevStartedAt);
   try {
-    const answers = parseJevReply(
-      await deps.client.systemOne({
-        state,
-        model: config.jev.model,
-        questions: routeQuestions(candidates),
-      }),
-    );
+    const askRouter = async () => {
+      const payload = await deps.client.systemOne(
+        {
+          state,
+          model: routingConfig.model,
+          questions: routeQuestions(candidates),
+        },
+        routingConfig,
+      );
+      const cost = reportedRouterCost(record(payload));
+      if (cost !== null)
+        inputs.routerCostUsd = (inputs.routerCostUsd ?? 0) + cost;
+      const answers = parseJevReply(payload);
+      if (
+        !candidates.some(({ id }) => (answers.model.probabilities[id] ?? 0) > 0)
+      )
+        throw new Error(
+          `Jev picked ${answers.model.choice} and gave no probability to an eligible candidate`,
+        );
+      return answers;
+    };
+    let answers: JevAnswers;
+    try {
+      answers = await askRouter();
+    } catch (error) {
+      if (router.arm !== "challenger" || router.challengerError) throw error;
+      router.challengerError = true;
+      routingConfig = router.incumbent;
+      inputs.jevModel = routingConfig.model;
+      inputs.jevProvider = routingConfig.provider;
+      inputs.challengerError = true;
+      notices.push("challenger router failed; used incumbent");
+      answers = await askRouter();
+    }
     const routingLatencyMs = routingLatency();
     const weighted = weightedPick(
       candidates,
@@ -1223,6 +1324,7 @@ export async function route(
         judgmentLimitsRelaxed &&
           "every model meeting the judgment requirement was over a quota cutoff; limits relaxed within those models",
         ...notices,
+        `router ${router.arm}: ${routingConfig.provider}/${routingConfig.model}`,
       ]),
       fellBack: false,
       needsBrowser: answers.needsBrowser,
@@ -1239,6 +1341,7 @@ export async function route(
       warnings: [...policyWarnings, ...spreadWarningsFor(picked)],
       inputs: {
         ...inputs,
+        ...pickMixInputs(config, pickWithEffort(picked)),
         jevServedModel: answers.servedModel,
         routingLatencyMs,
       },
@@ -1265,10 +1368,11 @@ export async function route(
     const fallbackEffort = fallback.efforts.includes(config.defaultEffort)
       ? config.defaultEffort
       : fallback.efforts[0];
+    const fallbackPick = `${fallback.id}@${roleEffort(options, fallback.efforts, fallbackEffort)}`;
     return {
       ...base,
       kind: "fallback",
-      pick: `${fallback.id}@${roleEffort(options, fallback.efforts, fallbackEffort)}`,
+      pick: fallbackPick,
       confidence: null,
       probabilities: {},
       effortProbabilities: {},
@@ -1290,6 +1394,7 @@ export async function route(
       warnings: spreadWarningsFor(fallback),
       inputs: {
         ...inputs,
+        ...pickMixInputs(config, fallbackPick),
         jevServedModel: null,
         routingLatencyMs: routingLatency(),
       },
@@ -1341,6 +1446,7 @@ export async function pinnedRoute(
   const { quota, quotaLatencyMs, quotaAgeMs } = await readQuota(config, deps);
   const warnings = pinWarnings(candidate, quota, config);
   return {
+    ...(options.router ? { router: options.router } : {}),
     version: ROUTE_RECORD_VERSION,
     constraints: routingConstraints(options),
     kind: "pinned",

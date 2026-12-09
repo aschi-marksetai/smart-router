@@ -377,10 +377,13 @@ test("OpenRouter Jev ZDR client sends the direct endpoint request", async () => 
     { input: string | URL | Request; init?: RequestInit } | undefined;
   const fixture =
     '{"model":"typesafe/jev-1.13-20260917","answers":{"kind":{"type":"choice","choice":"animal","probabilities":{"animal":1,"vehicle":0},"confidence":1}},"usage":{"input_tokens":312,"output_tokens":31,"cost":0.000013104},"id":"gen-dec-1","provider":"TypeSafe"}';
-  const client = defaultRouteDeps(loadedConfig, async (input, init) => {
-    received = { input, init };
-    return new Response(fixture);
-  }).client;
+  const client = defaultRouteDeps(
+    { ...loadedConfig, jev: config.jev },
+    async (input, init) => {
+      received = { input, init };
+      return new Response(fixture);
+    },
+  ).client;
   process.env.OPENROUTER_API_KEY = "test-key";
   try {
     const request = {
@@ -395,7 +398,7 @@ test("OpenRouter Jev ZDR client sends the direct endpoint request", async () => 
       model: "typesafe/jev-1.13-20260917",
       questions: routeQuestions([]),
     };
-    const response = await client.systemOne(request);
+    const response = await client.systemOne(request, loadedConfig.jev);
     expect(received?.input).toBe(OPENROUTER_SYSTEM_ONE_URL);
     expect(received?.init?.headers).toEqual({
       Authorization: "Bearer test-key",
@@ -436,7 +439,7 @@ test.each([
     kind: "routed",
     pick: "claude:opus@high",
     fellBack: false,
-    reason,
+    reason: `${reason} · router incumbent: typesafe/${config.jev.model}`,
     rawPick: "claude:opus",
     tiltChanged: false,
     lowConfidence: false,
@@ -975,7 +978,7 @@ test("the pace tilt moves the pick off a pool that is over pace", async () => {
   expect(tilted.weights["claude:fable"]).toBeCloseTo(Math.exp(-0.25));
   expect(tilted.weightedScores["codex:sol"]).toBeCloseTo(0.22 * Math.exp(0.5));
   expect(tilted.reason).toBe(
-    "Jev: claude:fable 0.43, codex:sol 0.22 · Claude 25 pts over pace, Codex 50 in reserve · tilt changed pick from claude:fable",
+    `Jev: claude:fable 0.43, codex:sol 0.22 · Claude 25 pts over pace, Codex 50 in reserve · tilt changed pick from claude:fable · router incumbent: typesafe/${config.jev.model}`,
   );
   const untilted = record(
     await route(
@@ -2296,8 +2299,12 @@ function openAIReply(questions: ReturnType<typeof routeQuestions>) {
   };
 }
 
-for (const zdr of [true, false]) {
-  test(`OpenAI maps requests and answers with zdr=${zdr}`, async () => {
+for (const [zdr, challenger] of [
+  [true, false],
+  [false, false],
+  [true, true],
+]) {
+  test(`OpenAI maps requests and answers with zdr=${zdr}, challenger=${challenger}`, async () => {
     const keyEnv = "SMART_ROUTER_TEST_OPENAI_KEY";
     process.env[keyEnv] = "openai-test-key";
     try {
@@ -2310,6 +2317,10 @@ for (const zdr of [true, false]) {
           zdr,
         },
       };
+      if (challenger) {
+        routeConfig.challenger = { ...routeConfig.jev, share: 1 };
+        routeConfig.jev = config.jev;
+      }
       const state = await route("Fix a parser bug", { dryRun: true }, deps());
       if (!("preferences" in state)) throw new Error("missing state");
       const questions = routeQuestions(state.candidates);
@@ -2369,6 +2380,9 @@ for (const zdr of [true, false]) {
         "codex:terra": 0,
         "pi:openrouter/model": 0,
       });
+      expect(result.router?.arm).toBe(challenger ? "challenger" : "incumbent");
+      expect(result.router?.challengerError).toBe(false);
+      expect(result.inputs.jevProvider).toBe("openai");
       expect(result.inputs.jevServedModel).toBe("gpt-6-luna");
       expect(result.needsBrowser).toBe(0.8);
       expect(calls).toBe(1);
@@ -2489,3 +2503,105 @@ test("OpenAI uses a ten-second deadline and falls back when its signal aborts", 
     delete process.env[keyEnv];
   }
 });
+const challenger = {
+  provider: "openrouter",
+  model: "openai/luna",
+  zdr: true,
+  share: 0.5,
+} satisfies NonNullable<Config["challenger"]>;
+
+test.each([
+  [0, 0, "incumbent"],
+  [1, 0.99, "challenger"],
+  [0.5, 0.49, "challenger"],
+  [0.5, 0.5, "incumbent"],
+] as const)(
+  "router share %s with random %s assigns %s",
+  async (share, random, arm) => {
+    let usedRouter: Config["jev"] | undefined;
+    const result = record(
+      await route(
+        "fix a parser",
+        {},
+        deps({
+          config: { ...config, challenger: { ...challenger, share } },
+          random: () => random,
+          client: {
+            systemOne: async (request, router) => {
+              usedRouter = router;
+              expect(router?.model).toBe(request.model);
+              return {
+                ...jevReply("codex:terra", undefined, 0.9, "low"),
+                usage: { cost: 0.001 },
+              };
+            },
+          },
+        }),
+      ),
+    );
+    expect(result.router?.arm).toBe(arm);
+    expect(result.inputs).toMatchObject({
+      jevProvider: usedRouter?.provider,
+      jevModel: usedRouter?.model,
+      routerCostUsd: 0.001,
+      cheaperThanDefault: true,
+    });
+    expect(result.reason).toContain(
+      `router ${arm}: ${usedRouter?.provider}/${usedRouter?.model}`,
+    );
+    const retried = record(
+      await route(
+        "retry",
+        { router: result.router },
+        deps({
+          config: {
+            ...config,
+            challenger: { ...challenger, share: arm === "challenger" ? 0 : 1 },
+          },
+        }),
+      ),
+    );
+    expect(retried.router).toEqual(result.router);
+  },
+);
+
+test.each(["error", "malformed", "ineligible"])(
+  "challenger %s falls back to incumbent and taints retries",
+  async (failure) => {
+    const calls: string[] = [];
+    const result = record(
+      await route(
+        "task",
+        {},
+        deps({
+          config: { ...config, challenger: { ...challenger, share: 1 } },
+          client: {
+            systemOne: async (request) => {
+              calls.push(request.model);
+              if (calls.length > 1) return jevReply("claude:opus");
+              if (failure === "error") throw new Error("offline");
+              if (failure === "ineligible") return jevReply("unavailable");
+              return { answers: {}, usage: { cost: 0.002 } };
+            },
+          },
+        }),
+      ),
+    );
+    expect(calls).toEqual([challenger.model, config.jev.model]);
+    expect(result).toMatchObject({
+      kind: "routed",
+      router: {
+        arm: "challenger",
+        config: { model: challenger.model },
+        challengerError: true,
+      },
+      inputs: { challengerError: true, jevModel: config.jev.model },
+    });
+    expect(result.reason).toContain("challenger router failed; used incumbent");
+    const retry = record(
+      await route("retry", { router: result.router }, deps()),
+    );
+    expect(retry.router).toEqual(result.router);
+    expect(retry.inputs.challengerError).toBe(false);
+  },
+);

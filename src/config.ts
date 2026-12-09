@@ -1,7 +1,7 @@
 import { mkdir, readFile, realpath, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { configDir } from "./paths.ts";
-import { isMissingFile } from "./files.ts";
+import { record, isMissingFile } from "./files.ts";
 
 export const CONFIG_VERSION = 1;
 export const DEFAULT_EFFORT = "medium";
@@ -40,6 +40,8 @@ export const DEFAULT_HARNESS_CAPABILITIES: Record<HarnessName, string> = {
   pi: "",
 };
 const CONFIG_FILE_NAME = "config.json";
+const ROUTER_PROVIDERS = Object.keys(DEFAULT_JEV_MODELS);
+const API_KEY_ENV_PATTERN = /^[A-Za-z_][A-Za-z0-9_]*$/;
 // Tier 1 is cheapest, 4 strongest. Matched against the model name; the first match wins.
 export const MODEL_TRAIT_DEFAULTS: {
   match: string;
@@ -112,6 +114,12 @@ export type ConcurrencyRules = {
   maxPerCaller: number;
   maxDepth: number;
 };
+export type RouterConfig = {
+  model: string;
+  apiKeyEnv?: string;
+  provider: keyof typeof DEFAULT_JEV_MODELS;
+  zdr: boolean;
+};
 export type Config = {
   version: number;
   harnesses: {
@@ -149,12 +157,8 @@ export type Config = {
     autoSandbox: boolean;
     allowFullAccess: boolean;
   };
-  jev: {
-    model: string;
-    apiKeyEnv?: string;
-    provider: "typesafe" | "openrouter" | "openai";
-    zdr: boolean;
-  };
+  jev: RouterConfig;
+  challenger?: RouterConfig & { share: number };
   quota: { enabled: boolean; providers: Partial<Record<HarnessName, string>> };
   updates?: { check: boolean };
 };
@@ -291,6 +295,7 @@ export async function loadConfig(): Promise<NormalizedConfig> {
       jev.apiKeyEnv === OPENROUTER_API_KEY_ENV
     )
       delete jev.apiKeyEnv;
+    validateChallenger(saved.challenger, jev);
     return {
       ...DEFAULT_CONFIG,
       ...saved,
@@ -342,4 +347,36 @@ export async function saveConfig(config: Config): Promise<void> {
     throw error;
   });
   await writeFile(destination, `${JSON.stringify(config, null, 2)}\n`);
+}
+
+function validateChallenger(value: unknown, incumbent: RouterConfig): void {
+  if (value === undefined) return;
+  const challenger = record(value);
+  if (!challenger) throw new Error("Invalid challenger: require an object");
+  if (
+    typeof challenger.provider !== "string" ||
+    !ROUTER_PROVIDERS.includes(challenger.provider)
+  )
+    throw new Error(
+      `Invalid challenger.provider: expected ${ROUTER_PROVIDERS.join(", ")}`,
+    );
+  if (typeof challenger.model !== "string" || !challenger.model.trim())
+    throw new Error("Invalid challenger.model: require a nonempty string");
+  if (typeof challenger.zdr !== "boolean")
+    throw new Error("Invalid challenger.zdr: require a boolean");
+  if (
+    typeof challenger.share !== "number" ||
+    !(challenger.share >= 0 && challenger.share <= 1)
+  )
+    throw new Error("Invalid challenger.share: require a number in [0, 1]");
+  if (incumbent.zdr && !challenger.zdr)
+    throw new Error("challenger.zdr must be true when jev.zdr is true");
+  if (challenger.apiKeyEnv === undefined) return;
+  if (
+    typeof challenger.apiKeyEnv !== "string" ||
+    !API_KEY_ENV_PATTERN.test(challenger.apiKeyEnv)
+  )
+    throw new Error(
+      "Invalid challenger.apiKeyEnv: require an environment variable name",
+    );
 }

@@ -128,6 +128,27 @@ These are less proven than the balancing above, so each one is recorded on every
 | `repoContext`     | 0.5     | tracked file count, top five extensions and whether tests exist, from `git ls-files` (skipped after 300 ms) |
 | `outcomeFeedback` | 0.5     | each candidate's last 14 days: runs, failed, retried, escalated from, rated good, rated bad                 |
 
+**Router A/B test.** Add an optional top-level `challenger`, a complete `jev` configuration plus `share`:
+
+```json
+{
+  "challenger": {
+    "provider": "openrouter",
+    "model": "openai/gpt-6-luna-decisions-20261006",
+    "zdr": true,
+    "share": 0.5
+  }
+}
+```
+
+`provider` accepts `typesafe`, `openrouter` or `openai`. `provider`, `model`, `zdr` and `share` are required; `apiKeyEnv` optionally names a custom environment variable. Share must be in [0, 1]. Omit the challenger or use 0 to keep all first routes on `jev`; 1 sends all to the challenger. A challenger cannot disable ZDR when `jev.zdr` is true, even at share 0. Each routed spawn, `route` and `route --launch` draws independently. Concrete model pins skip assignment.
+
+The route's `router` saves its arm, router config and incumbent config (environment variable names only). Retries, including `--up` and T3 launches, and provider-refusal reruns keep that assignment despite config changes. A challenger error or malformed reply reruns through the incumbent; `inputs.challengerError` marks the failed call, while `router.challengerError` keeps that chain excluded from outcome comparisons. Later retries use the incumbent. Existing `inputs.jevModel`, `jevServedModel` and `routingLatencyMs` retain their names; `jevProvider` and `routerCostUsd` add provider and reported USD cost. Refusal reruns accumulate router latency and reported cost; absent cost remains unknown.
+
+`stats` and `stats --json` compare the recorded arms: route and comparison sample sizes; default-model and lower-effort/cheaper-tier pick shares against the default saved at decision time; ratings, failures, retry-up rate, refusals, delegated cost coverage, router latency p50/p95, reported router cost coverage and challenger errors. Historical unassigned routes and initial concrete pins are outside this comparison. Error-tainted chains are excluded from outcome and pick comparisons. Thirty settled sessions per arm (`ROUTER_COMPARISON_MINIMUM_SAMPLE`) are required before the sample is marked sufficient; the report remains descriptive and declares no winner. `route` alone prints a record; session statistics cover spawned or attached sessions.
+
+The CLI reason identifies the arm and provider/model. OpenClaw logs that reason, T3 launch/attach retains the record, and the Claude Code plugin displays the reason through its existing route view; their adapters need no changes. Pool balance still comes from quota. The Codex skill documents the same configuration and attribution.
+
 [evals/replay](evals/replay/README.md) replays recorded sessions under each policy as a dry run. It never runs a task; an execution benchmark needs a graded task set and your budget approval.
 
 ## Native-subagent guard

@@ -761,6 +761,7 @@ function retryRouteOptions(
   if (!retry) return {};
   const { original } = retry;
   return {
+    router: original.route?.router ?? null,
     previousAttempt: previousAttemptFrom(original, retry.note),
     strongerThan: retry.up
       ? {
@@ -998,7 +999,12 @@ async function spawnCommand(
       model: pinnedModel.model,
       effort,
     };
-    routeResult = await pinnedRoute(pinnedModel, effort, options, routeDeps);
+    routeResult = await pinnedRoute(
+      pinnedModel,
+      effort,
+      { ...options, ...retryRouteOptions(retry) },
+      routeDeps,
+    );
     selected = parsePick(routeResult.pick);
     if (routeResult.warnings.length)
       await appendAuditLine(PIN_WARNINGS_LOG, {
@@ -1259,6 +1265,14 @@ async function spawnCommand(
   deps.exit(SUCCESS_EXIT_CODE);
 }
 
+function sumOptionalCosts(
+  first: number | null | undefined,
+  second: number | null | undefined,
+): number | null {
+  if (first === null || first === undefined) return second ?? null;
+  return first + (second ?? 0);
+}
+
 async function runSpawnTurn(
   session: Session,
   prompt: string,
@@ -1342,6 +1356,7 @@ async function runSpawnTurn(
               ...options,
               cwd: session.cwd,
               dryRun: false,
+              router: session.route?.router ?? null,
               harnessOnly: otherFamily,
               claudeOnly,
               confinedCodexAvailable,
@@ -1379,6 +1394,19 @@ async function runSpawnTurn(
             Object.assign(session, selected, launch.sessionSettings);
             session.route = {
               ...routed,
+              inputs: {
+                ...routed.inputs,
+                challengerError:
+                  routed.inputs.challengerError ||
+                  session.route?.inputs.challengerError,
+                routingLatencyMs:
+                  (routed.inputs.routingLatencyMs ?? 0) +
+                  (session.route?.inputs.routingLatencyMs ?? 0),
+                routerCostUsd: sumOptionalCosts(
+                  routed.inputs.routerCostUsd,
+                  session.route?.inputs.routerCostUsd,
+                ),
+              },
               kind: "refusal_fallback",
               fellBack: true,
               reason: `provider refusal on ${stored.harness}:${stored.model}; ${routed.reason}`,

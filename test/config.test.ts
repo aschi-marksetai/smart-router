@@ -266,3 +266,59 @@ test("config identity rejects ambiguous Pi paths and matches families by tokens"
   expect(normalized.models[1].family).toBe("solar");
   expect(normalized.models[1].tier).toBeUndefined();
 });
+
+test("validates the complete challenger and enforces incumbent privacy", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "smart-router-challenger-"));
+  temporaryDirectories.push(directory);
+  process.env[CONFIG_DIRECTORY_ENV] = directory;
+  const challenger = {
+    provider: "openrouter",
+    model: "openai/luna",
+    zdr: true,
+    share: 0.5,
+    apiKeyEnv: "CUSTOM_KEY",
+  };
+  for (const share of [0, 0.5, 1]) {
+    await writeFile(
+      join(directory, "config.json"),
+      JSON.stringify({
+        challenger: { ...challenger, share },
+        jev: { zdr: true },
+      }),
+    );
+    expect((await loadConfig()).challenger?.share).toBe(share);
+  }
+  for (const invalid of [
+    null,
+    { provider: "other" },
+    { model: " " },
+    { zdr: "true" },
+    { share: -0.1 },
+    { share: 1.1 },
+    { share: "0.5" },
+    { apiKeyEnv: "" },
+    { apiKeyEnv: 1 },
+    { apiKeyEnv: "BAD KEY" },
+  ]) {
+    await writeFile(
+      join(directory, "config.json"),
+      JSON.stringify({
+        challenger: invalid === null ? null : { ...challenger, ...invalid },
+      }),
+    );
+    await expect(loadConfig()).rejects.toThrow("Invalid challenger");
+  }
+  await writeFile(
+    join(directory, "config.json"),
+    JSON.stringify({
+      challenger: { ...challenger, zdr: false, share: 0 },
+      jev: { zdr: true },
+    }),
+  );
+  await expect(loadConfig()).rejects.toThrow("challenger.zdr must be true");
+  await writeFile(
+    join(directory, "config.json"),
+    JSON.stringify({ challenger: { ...challenger, zdr: false } }),
+  );
+  expect((await loadConfig()).challenger?.zdr).toBe(false);
+});

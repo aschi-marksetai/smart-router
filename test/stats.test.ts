@@ -1,5 +1,6 @@
 import "./environment.ts";
 import { expect, test } from "bun:test";
+import { DEFAULT_CONFIG } from "../src/config.ts";
 import type { RouteRecord } from "../src/route.ts";
 import type { Session } from "../src/sessions.ts";
 import {
@@ -603,4 +604,115 @@ test("unknown costs show coverage and list-spend lower bounds in text, JSON and 
     costUsd: 2,
     listCostUsd: 2,
   });
+});
+
+test("router comparison separates arms, cost coverage, mix, outcomes and challenger errors", () => {
+  const router = (
+    arm: "incumbent" | "challenger",
+    challengerError = false,
+  ) => ({
+    arm,
+    config: DEFAULT_CONFIG.jev,
+    incumbent: DEFAULT_CONFIG.jev,
+    challengerError,
+  });
+  const routed = (
+    arm: "incumbent" | "challenger",
+    latency: number,
+    pick = "codex:sol@high",
+    error = false,
+  ) =>
+    routeRecord({
+      router: router(arm, error),
+      pick,
+      inputs: {
+        ...routeRecord().inputs,
+        defaultPick: "codex:sol@high",
+        cheaperThanDefault: pick !== "codex:sol@high",
+        routingLatencyMs: latency,
+        routerCostUsd: 0.001,
+        challengerError: error,
+      },
+    });
+  const original = session({
+    route: routed("incumbent", 10),
+    rating: { value: "good", note: null, at: new Date(NOW).toISOString() },
+    usage: {
+      inputTokens: 0,
+      outputTokens: 0,
+      cachedInputTokens: 0,
+      cacheWriteTokens: 0,
+      costUsd: 2,
+    },
+  });
+  const retry = session({
+    route: routed("incumbent", 30, "codex:sol@low"),
+    retryOf: original.handle,
+    escalated: true,
+    status: "failed",
+    failureKind: "provider_refusal",
+    rating: { value: "bad", note: null, at: new Date(NOW).toISOString() },
+  });
+  const result = report([
+    original,
+    retry,
+    session({ route: routed("challenger", 20) }),
+    session({
+      route: routed("challenger", 40, undefined, true),
+      status: "failed",
+      usage: {
+        inputTokens: 0,
+        outputTokens: 0,
+        cachedInputTokens: 0,
+        cacheWriteTokens: 0,
+        costUsd: 100,
+      },
+    }),
+    session({ route: routeRecord({ router: router("challenger", true) }) }),
+    session(),
+  ]);
+  expect(result.routerComparison).toMatchObject({
+    minimumSample: 30,
+    sufficientSample: false,
+    arms: {
+      incumbent: {
+        routes: 2,
+        comparisonSessions: 2,
+        pickMixSamples: 2,
+        defaultModelPercent: 100,
+        cheaperPercent: 50,
+        ratedGood: 1,
+        ratedBad: 1,
+        failedSessions: 1,
+        retryUp: 1,
+        retryUpPercent: 50,
+        providerRefusals: 1,
+        costUsd: 2,
+        pricedSessions: 1,
+        routerLatencyP50Ms: 10,
+        routerLatencyP95Ms: 30,
+        routerCostUsd: 0.002,
+      },
+      challenger: {
+        routes: 3,
+        comparisonSessions: 1,
+        challengerErrors: 1,
+        failedSessions: 0,
+        costUsd: 0,
+        routerCostSamples: 2,
+        routerLatencySamples: 2,
+      },
+    },
+  });
+  expect(formatStats(result)).toContain("insufficient sample; no winner");
+  expect(formatStats(result)).toContain("router cost $0.002000");
+  const enough = report(
+    Array.from({ length: 60 }, (_, index) =>
+      session({ route: routed(index < 30 ? "incumbent" : "challenger", 10) }),
+    ),
+  );
+  expect(enough.routerComparison.sufficientSample).toBe(true);
+  expect(formatStats(enough)).toContain(
+    "descriptive comparison; no winner inferred",
+  );
 });

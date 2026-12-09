@@ -69,6 +69,14 @@ The router enforces quota itself. A pool or model window at its cutoff is exclud
 
 When a pool is over pace and another has reserve, native subagents (Claude Code's Agent tool, Codex's `spawn_agent`) are denied by a hook with a message telling you to delegate through smart-router instead. Do that; do not look for another way to start the subagent.
 
+## Router A/B test
+
+An optional top-level `challenger` in `config.json` accepts the full `jev` shape plus a probability: `{"provider":"openrouter","model":"openai/gpt-6-luna-decisions-20261006","zdr":true,"share":0.5}`. Provider accepts `typesafe`, `openrouter` or `openai`. All four fields are required; optional `apiKeyEnv` names a custom key variable. Share is in [0, 1]; absent or 0 keeps first routes on the incumbent, and 1 selects the challenger. A challenger must keep ZDR enabled when `jev.zdr` is true.
+
+Spawn, `route`, and `route --launch` assign an arm using the same routing client. Relay `route.reason`, which identifies the router. Retry, `--up`, T3 launch/attach and refusal reruns keep the saved arm and router config. Challenger errors fall back to the incumbent and exclude the affected chain from outcome comparisons; subsequent retries keep using the incumbent. Concrete model pins skip assignment.
+
+`stats` (also `--json`) reports per-arm sample sizes, default-model and lower-effort/cheaper-tier pick shares, ratings, failures, retry-up rate, refusals, delegated cost, router latency p50/p95, reported router cost and challenger errors. Costs include coverage counts. At least 30 settled sessions per arm are needed for a sufficient sample; no winner is inferred. Keep rating outcomes as usual. OpenClaw and the Claude plugin display the shared reason without adapter changes; quota pool balance is unaffected.
+
 ## Continue
 
 ```sh

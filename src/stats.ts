@@ -15,6 +15,7 @@ import { isRouteRecord, type RouteRecord, type RouteShadow } from "./route.ts";
 import type { Session } from "./sessions.ts";
 
 export const DEFAULT_STATS_DAYS = 7;
+export const ROUTER_COMPARISON_MINIMUM_SAMPLE = 30;
 // One model taking this share of routed picks means the router has stopped choosing.
 export const COLLAPSE_SHARE = 0.9;
 // Below this many routed picks a 90% share is noise, not collapse.
@@ -81,6 +82,7 @@ type Feature = {
   fired: (entry: StatsEntry) => boolean;
 };
 export type StatsReport = {
+  routerComparison: ReturnType<typeof routerComparison>;
   window: StatsWindow;
   sessions: number;
   // Harness-reported cost where there is one, else list cost at base rates, which undercounts long-context requests.
@@ -397,6 +399,108 @@ export function statsEntries(
     }));
 }
 
+function percentile(values: number[], quantile: number): number | null {
+  if (!values.length) return null;
+  const sorted = [...values].sort((left, right) => left - right);
+  return sorted[Math.ceil(sorted.length * quantile) - 1];
+}
+
+function routerComparison(entries: StatsEntry[], escalatedFrom: Set<string>) {
+  const arms = Object.fromEntries(
+    (["incumbent", "challenger"] as const).map((arm) => {
+      const routes = entries.filter(({ route }) => route?.router?.arm === arm);
+      const comparable = routes.filter(
+        ({ route }) => !route?.router?.challengerError,
+      );
+      const settled = comparable.filter(
+        ({ session }) =>
+          session.status === "done" ||
+          session.status === "failed" ||
+          session.status === "stopped",
+      );
+      const mix = comparable.filter(
+        ({ route }) => route?.inputs.defaultPick != null,
+      );
+      const latencies = routes.flatMap(({ route }) =>
+        typeof route?.inputs.routingLatencyMs === "number"
+          ? [route.inputs.routingLatencyMs]
+          : [],
+      );
+      const costs = routes.flatMap(({ route }) =>
+        typeof route?.inputs.routerCostUsd === "number"
+          ? [route.inputs.routerCostUsd]
+          : [],
+      );
+      const retryUp = count(comparable, ({ session }) =>
+        escalatedFrom.has(session.handle),
+      );
+      return [
+        arm,
+        {
+          routes: routes.length,
+          comparisonSessions: comparable.length,
+          settledSessions: settled.length,
+          challengerErrors: count(
+            routes,
+            ({ route }) => route?.inputs.challengerError === true,
+          ),
+          pickMixSamples: mix.length,
+          defaultModelPercent: percent(
+            count(
+              mix,
+              ({ route }) =>
+                route?.pick.split("@")[0] ===
+                route?.inputs.defaultPick?.split("@")[0],
+            ),
+            mix.length,
+          ),
+          cheaperPercent: percent(
+            count(
+              mix,
+              ({ route }) => route?.inputs.cheaperThanDefault === true,
+            ),
+            mix.length,
+          ),
+          ratedGood: count(
+            comparable,
+            ({ outcome }) => outcome.rating === "good",
+          ),
+          ratedBad: count(
+            comparable,
+            ({ outcome }) => outcome.rating === "bad",
+          ),
+          failedSessions: count(comparable, ({ outcome }) => outcome.failed),
+          retryUp,
+          retryUpPercent: percent(retryUp, comparable.length),
+          providerRefusals: count(
+            comparable,
+            ({ session, route }) =>
+              session.failureKind === "provider_refusal" ||
+              route?.kind === "refusal_fallback" ||
+              (session.turns ?? []).some(
+                ({ failureKind }) => failureKind === "provider_refusal",
+              ),
+          ),
+          ...groupCost(comparable),
+          routerLatencySamples: latencies.length,
+          routerLatencyP50Ms: percentile(latencies, 0.5),
+          routerLatencyP95Ms: percentile(latencies, 0.95),
+          routerCostSamples: costs.length,
+          routerCostUsd: costs.reduce((total, cost) => total + cost, 0),
+        },
+      ];
+    }),
+  );
+  return {
+    minimumSample: ROUTER_COMPARISON_MINIMUM_SAMPLE,
+    sufficientSample: Object.values(arms).every(
+      ({ settledSessions }) =>
+        settledSessions >= ROUTER_COMPARISON_MINIMUM_SAMPLE,
+    ),
+    arms,
+  };
+}
+
 export function statsReport(input: {
   entries: StatsEntry[];
   window: StatsWindow;
@@ -428,6 +532,7 @@ export function statsReport(input: {
       counts[decision] += 1;
   }
   return {
+    routerComparison: routerComparison(entries, escalatedFrom),
     window,
     sessions: entries.length,
     costUsd: cost,
@@ -634,6 +739,13 @@ export function formatStats(report: StatsReport): string {
     `  routed ${sources.routed}, pinned ${sources.pinned}, fallback ${sources.fallback}, refusal fallback ${sources.refusalFallback}, unrecorded ${sources.unrecorded}`,
     `  tilt changed ${sources.tiltChanged}, low confidence ${sources.lowConfidence}, limits relaxed ${sources.limitsRelaxed}, judgment policy relaxed ${sources.policyRelaxed}`,
     `  pin warnings issued ${sources.pinWarningsIssued}, ran anyway ${sources.pinWarningsRanAnyway}`,
+    `Router comparison (minimum ${report.routerComparison.minimumSample} settled sessions per arm; ${report.routerComparison.sufficientSample ? "descriptive comparison; no winner inferred" : "insufficient sample; no winner"})`,
+    ...Object.entries(report.routerComparison.arms).flatMap(([arm, stats]) => [
+      `  ${arm}: ${stats.routes} routes, ${stats.comparisonSessions} comparison sessions (${stats.settledSessions} settled), ${stats.challengerErrors} challenger errors (excluded)`,
+      `    pick mix n=${stats.pickMixSamples}: default model ${shown(stats.defaultModelPercent)}, lower effort or cheaper tier ${shown(stats.cheaperPercent)}`,
+      `    rated ${stats.ratedGood} good / ${stats.ratedBad} bad, failed ${stats.failedSessions}, retry --up ${stats.retryUp} (${shown(stats.retryUpPercent)}), provider refusals ${stats.providerRefusals}; delegated ${costText(stats)}`,
+      `    router latency n=${stats.routerLatencySamples}: p50 ${shown(stats.routerLatencyP50Ms, "ms")}, p95 ${shown(stats.routerLatencyP95Ms, "ms")}; router cost $${stats.routerCostUsd.toFixed(6)} (n=${stats.routerCostSamples}/${stats.routes})`,
+    ]),
     "Models",
     ...Object.entries(report.models).map(
       ([model, stats]) =>

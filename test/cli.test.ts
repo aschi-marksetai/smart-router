@@ -4419,3 +4419,90 @@ test("spawn retry warns about an inherited base it cannot apply", async () => {
     "Spawn cannot apply inherited base topic-base",
   );
 });
+
+test("challenger attribution survives retry, retry --up and T3 launches after config changes", async () => {
+  config.challenger = {
+    provider: "openrouter",
+    model: "openai/luna",
+    zdr: true,
+    share: 1,
+  };
+  await saveConfig(config);
+  runnerOutput = CODEX_OUTPUT;
+  const original = await cli(["spawn", "fix parser; stop when tests pass"]);
+  runnerOutput = CLAUDE_OUTPUT;
+  const assignment = original.json.route.router;
+  expect(assignment.arm).toBe("challenger");
+  config.challenger.share = 0;
+  await saveConfig(config);
+  for (const flags of [
+    [],
+    ["--up"],
+    ["--up", "--launch"],
+    ["--model", "claude:opus"],
+  ]) {
+    const result = await cli(["retry", original.json.handle, ...flags], {
+      routeDeps: (configuration) =>
+        routeDeps(configuration, { choice: "claude:opus" }),
+    });
+    expect(result.exitCode).toBe(0);
+    expect(result.json.route?.router ?? result.json.router).toEqual(assignment);
+    const handle = result.json.launch?.handle ?? result.json.handle;
+    expect((await loadSession(handle)).route?.router).toEqual(assignment);
+  }
+  const launch = await cli([
+    "route",
+    "add parser tests; stop when they pass",
+    "--launch",
+  ]);
+  expect(launch.json.router.arm).toBe("incumbent");
+  expect(
+    (await loadSession(launch.json.launch.handle)).route?.router?.arm,
+  ).toBe("incumbent");
+});
+
+test("refusal rerouting keeps the original challenger despite a changed allocation", async () => {
+  config.challenger = {
+    provider: "openrouter",
+    model: "openai/luna",
+    zdr: true,
+    share: 1,
+  };
+  await saveConfig(config);
+  const routers: string[] = [];
+  const result = await cli(["spawn", "fix parser; stop when tests pass"], {
+    routeDeps: (configuration) => {
+      const dependencies = routeDeps(configuration, {
+        choice: routers.length ? "claude:opus" : "codex:terra",
+      });
+      return {
+        ...dependencies,
+        client: {
+          systemOne: async (request, router) => {
+            routers.push(router?.model ?? "missing");
+            return Object.assign(
+              {},
+              await dependencies.client.systemOne(request),
+              { usage: { cost: 0.001 } },
+            );
+          },
+        },
+      };
+    },
+    runForeground: async (_argv, _cwd, _env, session) => {
+      if (session?.harness === "claude") return CLAUDE_OUTPUT;
+      config.challenger!.share = 0;
+      await saveConfig(config);
+      return CODEX_REFUSAL;
+    },
+  });
+  expect(result.exitCode).toBe(0);
+  expect(result.json.route).toMatchObject({
+    kind: "refusal_fallback",
+    router: { arm: "challenger", config: { model: "openai/luna" } },
+  });
+  expect(routers).toEqual(["openai/luna", "openai/luna"]);
+  expect(result.json.route.inputs.routerCostUsd).toBe(0.002);
+  const stats = await cli(["stats", "--json"]);
+  expect(stats.json.routerComparison.arms.challenger.providerRefusals).toBe(1);
+});

@@ -99,3 +99,39 @@ Run `smart-router wake "$SMART_ROUTER_HANDLE" --after-pid <pid>` before ending a
 `status`, `sessions` and `/sr` show pending wakes and a separate stuck flag. Running sessions are flagged only after at least 30 minutes of log silence with unchanged process-tree CPU for at least 30 minutes; CPU progress clears the flag. Runtime alone never flags a session.
 
 T3 threads waiting for an answer report `needsInput: true`; `wait` exits 2 so the parent can answer in T3.
+
+## Native pstack routing
+
+When a pstack skill asks for a model, effort, panel, N seats, worker, explorer, cloud agent or another vendor's reviewer, call smart-router once with the matching `--role`. For N swarm workers, route once with `--role swarm-worker` and run N workers on that one pick. Use `--seats` only for panels and multi-model races. Ignore pstack's named-model defaults and pstack-models files. A cloud agent maps to `swarm-worker` with worktree isolation: the caller launches that worker on its available execution surface; smart-router does not provision cloud infrastructure.
+
+{{ROLE_DEFAULTS}}
+
+Panel counts come from arena Phase A and interrogate's adoption of that panel. The caller runs the returned seats. Explicit flags replace the matching role defaults, including lists: `--exclude-vendor` replaces automatic caller-vendor exclusion, `--effort` below the floor wins, and `--hint` replaces the role hint. A role floor raises the routed effort within the model's supported efforts.
+
+Routing flags on `route`, `route --launch` and `spawn`:
+
+- `--role <role>` applies the table above.
+- `--exclude-vendor <vendor>` is repeatable. Vendors are model providers, such as anthropic and openai, independent of harness.
+- `--distinct-from <harness:model>` is repeatable and excludes the corresponding identity under `--distinct-by model|family|vendor` (default family). Family is a catalog field; Fable and Opus are different families from the same vendor.
+- `--effort <effort>` explicitly chooses supported effort.
+- `--seats N` on route and route --launch returns `{ picks, requested, returned, warnings }`. Each pick has its own reason and effort; with --launch each also has a registered handle and launch block. A short panel returns a shortfall warning. Spawn rejects explicit --seats and reports when a role's panel default is reduced to one worker.
+- `--isolation worktree` and `--base <ref>` on route --launch pass through to each launch block. Pass `launch.isolation` to delegate_task's isolation and use `launch.base` as the requested base on execution surfaces that support it. T3 delegate_task does not expose a base-ref field: do not silently discard a requested base; report that limitation before launching.
+
+Use `smart-router route "<task>" --role arena-runner --seats 3 --launch --cwd <repo>` for a panel, then run each pick's launch and attach its own handle. On spawn, worktree roles use the existing --worktree support; unsupported harness/confinement combinations emit warnings. Read-only launches carry the existing read-only sandbox or Claude plan permission mode; a caller whose T3 surface cannot enforce plan mode must report that limitation rather than launch a writing explorer.
+
+Cross-judge and second-opinion resolve the caller from the session named by SMART_ROUTER_HANDLE, then a saved session whose t3ThreadId matches T3CODE_THREAD_ID, then fall back to unambiguous Claude Code or Codex environment markers. If detection is unavailable or ambiguous, supply `--exclude-vendor` explicitly. Constraints and their flag/role/default sources are included in the route JSON and saved with the session; retries and provider-refusal fallback retain them.
+
+### Arena runners and independent judge
+
+Arena-runner and interrogate-reviewer default to family-distinct panels that spread across vendors: each later seat uses an unused vendor while an eligible candidate remains there, then reuses vendors. Spread overrides pace balance, while exhausted pools, model windows, exclusions, distinctness, effort floors and tier floors still apply. Warnings report a pace override or a panel limited to one vendor. Explicit --distinct-by replaces the role's vendor-spread default; its source is recorded.
+
+Arena-runner, interrogate-reviewer, cross-judge and second-opinion require model tier 2 or higher. Tier 1 haiku/luna models and models without a tier are excluded; sonnet/terra and stronger models remain eligible. An explicit --model pin overrides the tier floor, without overriding other routing constraints.
+
+On the judge route, pass --distinct-from for every runner pick so the judge cannot score its own model's candidate. Keep the default family distinction to exclude the runners' model lines too. For example, if the seats route returns codex:gpt-6.1-terra, codex:gpt-6.2-sol and claude:claude-sonnet-5-5:
+
+```sh
+smart-router route "Produce the arena candidates; stop when verified" --role arena-runner --seats 3 --launch --cwd "$PWD"
+smart-router route "Judge all arena candidates; stop after scoring" --role cross-judge --launch --cwd "$PWD" --distinct-from codex:gpt-6.1-terra --distinct-from codex:gpt-6.2-sol --distinct-from claude:claude-sonnet-5-5
+```
+
+Use the actual runner harness:model picks in the second command. If no independent judge survives, report that constraint instead of reusing a runner family.

@@ -1,7 +1,8 @@
+import * as sessionModule from "../src/sessions.ts";
 import { restoreEnvironmentVariable } from "./environment.ts";
 const previousTestEnvironment = { ...process.env };
 import { armWake } from "../src/wakes.ts";
-import { afterAll, afterEach, beforeEach, expect, test } from "bun:test";
+import { afterAll, afterEach, beforeEach, expect, test, spyOn } from "bun:test";
 import { execFileSync } from "node:child_process";
 import { writeFileSync } from "node:fs";
 import { createHash } from "node:crypto";
@@ -4085,4 +4086,336 @@ for await (const line of console) {
   const received = (await readFile(prompts, "utf8")).trim().split("\n").map((line) => JSON.parse(line));
   expect(received).toHaveLength(2);
   expect(received[1]).toBe(received[0]);
+});
+
+test("routing flags parse with repeated constraints and reject invalid values", async () => {
+  expectJson(
+    await cli([
+      "route",
+      "task",
+      "--exclude-vendor",
+      "openai",
+      "--distinct-from",
+      "codex:terra",
+      "--distinct-by",
+      "model",
+      "--effort",
+      "high",
+      "--hint",
+      "explicit",
+    ]),
+    {
+      pick: "claude:opus@high",
+      constraints: {
+        excludeVendor: ["openai"],
+        distinctFrom: ["codex:terra"],
+        distinctBy: "model",
+        effort: "high",
+        sources: { hint: "flag" },
+      },
+    },
+  );
+  for (const args of [
+    ["route", "task", "--exclude-vendor", "missing"],
+    [
+      "route",
+      "task",
+      "--exclude-vendor",
+      "openai",
+      "--exclude-vendor",
+      "anthropic",
+    ],
+    ["route", "task", "--distinct-by", "missing"],
+    ["route", "task", "--role", "missing"],
+    ["route", "task", "--seats", "0"],
+    ["route", "task", "--seats", "1.5"],
+    ["route", "task", "--isolation", "shared", "--launch"],
+    ["route", "task", "--isolation", "worktree"],
+    ["route", "task", "--base", "main"],
+    ["spawn", "task", "--seats", "2"],
+    [
+      "spawn",
+      "task",
+      "--model",
+      "claude:opus",
+      "--exclude-vendor",
+      "anthropic",
+    ],
+  ])
+    expect((await cli(args)).exitCode).toBe(1);
+});
+
+test("panel launches register a handle per distinct seat and carry isolation and base", async () => {
+  const result = await cli([
+    "route",
+    "task; stop when done",
+    "--launch",
+    "--role",
+    "arena-runner",
+    "--effort",
+    "high",
+    "--hint",
+    "explicit",
+    "--seats",
+    "3",
+    "--isolation",
+    "worktree",
+    "--base",
+    "main",
+  ]);
+  expectJson(result, { requested: 3, returned: 2 });
+  expect(result.stderr.match(/^Route:/gm)).toHaveLength(1);
+  expect(result.json.warnings[0]).toContain("requested 3, returned 2");
+  const handles = result.json.picks.map(
+    (pick: { launch: { handle: string } }) => pick.launch.handle,
+  );
+  expect(new Set(handles).size).toBe(2);
+  for (const pick of result.json.picks) {
+    expect(pick.launch).toMatchObject({
+      isolation: "worktree",
+      base: "main",
+      effort: "high",
+    });
+    expect(await loadSession(pick.launch.handle)).toMatchObject({
+      route: {
+        constraints: {
+          role: "arena-runner",
+          sources: { effort: "flag", hint: "flag" },
+        },
+      },
+    });
+  }
+});
+
+test("spawn honors role read-only and worktree defaults and reports panel reduction", async () => {
+  const explorer = await cli([
+    "spawn",
+    "task",
+    "--role",
+    "explorer",
+    "--dry-run",
+  ]);
+  expectJson(explorer, { constraints: { role: "explorer", readOnly: true } });
+  runnerOutput = CODEX_OUTPUT;
+  const readOnly = await cli(["spawn", "task", "--role", "explorer"]);
+  expect(readOnly.exitCode).toBe(0);
+  expect(runnerArguments[0]).toContain("read-only");
+  runnerArguments = [];
+  const worker = await cli([
+    "spawn",
+    "task",
+    "--role",
+    "arena-runner",
+    "--effort",
+    "high",
+  ]);
+  expect(worker.exitCode).toBe(0);
+  expect(worker.json.route.warnings.join(" ")).toContain(
+    "spawn runs one worker",
+  );
+  expect(runnerArguments[0]).toContain("--worktree");
+});
+
+test("retry and retry --up persist hard exclusions and distinct identities", async () => {
+  const first = await cli([
+    "spawn",
+    "task",
+    "--exclude-vendor",
+    "openai",
+    "--distinct-from",
+    "codex:terra",
+  ]);
+  expect(first.exitCode).toBe(0);
+  const retry = await cli(["retry", first.json.handle, "--dry-run"]);
+  expectJson(retry, {
+    pick: "claude:opus@high",
+    constraints: { excludeVendor: ["openai"], distinctFrom: ["codex:terra"] },
+  });
+  const up = await cli(["retry", first.json.handle, "--up", "--dry-run"]);
+  expect(up.exitCode).toBe(1);
+  expect(up.json.error).toContain("no available candidate is stronger");
+});
+
+test("refusal fallback cannot cross a saved vendor exclusion", async () => {
+  let calls = 0;
+  const result = await cli(["spawn", "task", "--exclude-vendor", "anthropic"], {
+    runForeground: async () => {
+      calls++;
+      return CODEX_REFUSAL;
+    },
+  });
+  expect(result.exitCode).toBe(1);
+  expect(calls).toBe(1);
+  expect(result.stderr).toContain("Refusal fallback unavailable");
+  expect(await loadSession(result.json.handle)).toMatchObject({
+    route: { constraints: { excludeVendor: ["anthropic"] } },
+  });
+});
+
+test("install writes the new role and routing docs only into temporary homes", async () => {
+  const installed = await cli(["install-skill"]);
+  expect(installed.exitCode).toBe(0);
+  for (const path of [
+    installed.json.skillPath,
+    installed.json.codexSkillPath,
+  ]) {
+    expect(path.startsWith(directory)).toBe(true);
+    const content = await readFile(path, "utf8");
+    for (const flag of [
+      "--exclude-vendor",
+      "--distinct-from",
+      "--distinct-by",
+      "--seats",
+      "--role",
+      "--isolation",
+      "--base",
+    ])
+      expect(content).toContain(flag);
+    expect(content).toContain("Explicit flags replace");
+    expect(content).toContain("cloud agent maps to `swarm-worker`");
+    expect(content).toContain(
+      "| explorer | read-only code exploration | low |",
+    );
+  }
+});
+
+test("retrying a seat launches exactly one constrained seat", async () => {
+  const panel = await cli([
+    "route",
+    "task",
+    "--role",
+    "arena-runner",
+    "--seats",
+    "2",
+    "--launch",
+  ]);
+  expect(panel.exitCode).toBe(0);
+  const pick = panel.json.picks[0];
+  const session = await loadSession(pick.launch.handle);
+  session.status = SESSION_STATUS.done;
+  await saveSession(session);
+  const retry = await cli(["retry", session.handle, "--launch"]);
+  expect(retry.exitCode).toBe(0);
+  expect(retry.json.picks).toBeUndefined();
+  expect(retry.json.pick).toBe(pick.pick);
+  expect(retry.json.constraints.distinctFrom).toEqual(
+    pick.constraints.distinctFrom,
+  );
+  expect(retry.json.constraints.sources.distinctFrom).toBe("inherited");
+});
+
+test("saved explicit effort does not prevent retry up from increasing effort", async () => {
+  config.models[1].efforts = ["high", "xhigh"];
+  await saveConfig(config);
+  runnerOutput = CODEX_OUTPUT;
+  const first = await cli(["spawn", "task", "--effort", "high"]);
+  expect(first.exitCode).toBe(0);
+  const retry = await cli(["retry", first.json.handle, "--up", "--dry-run"]);
+  expectJson(retry, { pick: "codex:terra@xhigh" });
+});
+
+test("explorer read-only settings follow the selected harness through refusal and retry", async () => {
+  let calls = 0;
+  const fallback = await cli(
+    ["spawn", "task", "--role", "explorer", "--model", "claude:auto"],
+    {
+      runForeground: async (argv, _cwd, _env, session) => {
+        calls++;
+        if (calls === 1) {
+          expect(argv).toContain("plan");
+          return CLAUDE_REFUSAL;
+        }
+        expect(session?.harness).toBe("codex");
+        expect(argv).toContain("read-only");
+        return CODEX_OUTPUT;
+      },
+    },
+  );
+  expect(fallback.exitCode).toBe(0);
+  expect(calls).toBe(2);
+  const stored = await loadSession(fallback.json.handle);
+  expect(stored.permissionMode).toBeUndefined();
+  expect(fallback.stderr).not.toContain("ignored --permission-mode");
+  const retry = await cli(["retry", stored.handle, "--launch"]);
+  expect(retry.exitCode).toBe(0);
+  expect(retry.json.launch.sandbox).toBe("read-only");
+});
+
+test("caller session identity wins over nested harness markers and Pi wrappers", async () => {
+  const previousClaude = process.env.CLAUDECODE;
+  const previousCodex = process.env.CODEX_THREAD_ID;
+  try {
+    process.env.CLAUDECODE = "1";
+    process.env.CODEX_THREAD_ID = "nested";
+    const caller = await createSession({
+      harness: "codex",
+      model: "terra",
+      effort: "high",
+      cwd: directory,
+      prompt: "caller",
+      status: SESSION_STATUS.done,
+    });
+    process.env.SMART_ROUTER_HANDLE = caller.handle;
+    expectJson(await cli(["route", "task", "--role", "cross-judge"]), {
+      constraints: { excludeVendor: ["openai"] },
+    });
+    config.models.push({
+      id: "pi:example/opus",
+      harness: "pi",
+      model: "example/opus",
+      efforts: ["high"],
+      vendor: "example",
+      family: "opus",
+    });
+    await saveConfig(config);
+    caller.harness = "pi";
+    caller.model = "example/opus";
+    await saveSession(caller);
+    expectJson(await cli(["route", "task", "--role", "second-opinion"]), {
+      constraints: { excludeVendor: ["example"] },
+    });
+  } finally {
+    restoreEnvironmentVariable("CLAUDECODE", previousClaude);
+    restoreEnvironmentVariable("CODEX_THREAD_ID", previousCodex);
+  }
+});
+
+test("partial launch registration reports handles already registered", async () => {
+  const create = sessionModule.createSession;
+  let calls = 0;
+  const registered: string[] = [];
+  const mocked = spyOn(sessionModule, "createSession").mockImplementation(
+    async (...args) => {
+      calls++;
+      if (calls === 2) throw new Error("second registration failed");
+      const session = await create(...args);
+      registered.push(session.handle);
+      return session;
+    },
+  );
+  try {
+    const panel = await cli(["route", "task", "--seats", "2", "--launch"]);
+    expect(panel.exitCode).toBe(1);
+    expect(registered).toHaveLength(1);
+    expect(panel.json.error).toContain(
+      `already registered handles: ${registered[0]}`,
+    );
+  } finally {
+    mocked.mockRestore();
+  }
+});
+
+test("spawn retry warns about an inherited base it cannot apply", async () => {
+  runnerOutput = CODEX_OUTPUT;
+  const first = await cli(["spawn", "task"]);
+  expect(first.exitCode).toBe(0);
+  const session = await loadSession(first.json.handle);
+  if (!session.route?.constraints) throw new Error("missing constraints");
+  session.route.constraints.base = "topic-base";
+  await saveSession(session);
+  const retry = await cli(["retry", session.handle, "--dry-run"]);
+  expect(retry.exitCode).toBe(0);
+  expect(retry.json.warnings.join(" ")).toContain(
+    "Spawn cannot apply inherited base topic-base",
+  );
 });

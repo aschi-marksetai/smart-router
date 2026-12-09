@@ -1,9 +1,26 @@
+import {
+  constrainCandidates,
+  constraintDescription,
+  NoCandidatesError,
+} from "./constraints.ts";
+import {
+  resolveRole,
+  EFFORT_ORDER,
+  DEFAULT_DISTINCT_BY,
+  effortConstraintReason,
+  roleEffort,
+  supportsRoleEffort,
+  ROLE_DEFAULTS,
+  type RoutingConstraints,
+} from "./roles.ts";
 import { createHash, randomUUID } from "node:crypto";
 import { readFile, mkdir, rename, rm, stat, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { choice, noul, TypeSafeClient } from "@typesafe-ai/sdk";
 import {
   applyQuotaLimits,
+  poolImbalance,
+  quotaLimitReason,
   fallbackCandidate,
   paceSummary,
   pinWarnings,
@@ -11,6 +28,9 @@ import {
   type Exclusion,
 } from "./balance.ts";
 import {
+  normalizeConfig,
+  normalizeModel,
+  OPENROUTER_PROVIDER_PREFIX,
   DEFAULT_HARNESS_CAPABILITIES,
   jevApiKeyEnv,
   ROUTE_POLICY_JEV,
@@ -51,7 +71,7 @@ export const OPENROUTER_ZDR_URL = `${OPENROUTER_API_BASE_URL}/v1/endpoints/zdr`;
 export const OPENROUTER_SYSTEM_ONE_URL = `${OPENROUTER_API_BASE_URL}/v1/systemone`;
 const OPENROUTER_ZDR_CACHE_FILE = "openrouter-zdr.json";
 const OPENROUTER_ZDR_CACHE_INTERVAL_MS = 24 * 60 * 60 * 1000;
-const OPENROUTER_PROVIDER_PREFIX = "openrouter/";
+
 const PREFERENCES_FILE_NAME = "preferences.md";
 const PREFERENCES_SNAPSHOT_DIRECTORY = "preferences";
 const PICK_INSTRUCTIONS =
@@ -74,16 +94,13 @@ export const CODEX_WORKSPACE_WRITE_SANDBOX = "workspace-write";
 export const CODEX_DANGER_FULL_ACCESS_SANDBOX = "danger-full-access";
 export const CODEX_NETWORK_ACCESS_OVERRIDE =
   "sandbox_workspace_write.network_access=true";
-const EFFORT_LEVELS = ["low", "medium", "high", "xhigh", "max"];
-// Only for comparing efforts on retry --up; picking an effort still uses EFFORT_LEVELS.
-const ESCALATION_EFFORT_ORDER = [...EFFORT_LEVELS, "ultra"];
+const EFFORT_LEVELS = EFFORT_ORDER.filter((effort) => effort !== "ultra");
 
 export function isStrongerEffort(effort: string, than: string): boolean {
-  return (
-    ESCALATION_EFFORT_ORDER.indexOf(effort) >
-    ESCALATION_EFFORT_ORDER.indexOf(than)
-  );
+  return EFFORT_ORDER.indexOf(effort) > EFFORT_ORDER.indexOf(than);
 }
+class EffortEscalationError extends Error {}
+
 export const ROUTE_RECORD_VERSION = 2;
 const REASON_SEPARATOR = " · ";
 const REASON_TOP_PROBABILITIES = 2;
@@ -93,7 +110,9 @@ const ZDR_UNAVAILABLE_NOTICE =
   "OpenRouter ZDR list unavailable; OpenRouter candidates dropped";
 const PREVIOUS_RESULT_TAIL_LENGTH = 2_000;
 
-export type RouteOptions = {
+export type RouteOptions = RoutingConstraints & {
+  seatSelection?: boolean;
+  usedSeatVendors?: string[];
   cwd?: string;
   hint?: string;
   confidential?: boolean;
@@ -116,6 +135,8 @@ export type PreviousAttempt = {
   note: string | null;
 };
 export type RouteCandidate = {
+  vendor: string;
+  family: string;
   id: string;
   harness: HarnessName;
   model: string;
@@ -136,6 +157,7 @@ export type RouteState = {
   recentOutcomes?: Record<string, ModelOutcomes>;
 };
 export type RouteDryRun = RouteState & {
+  constraints: RoutingConstraints;
   excluded: Exclusion[];
   limitsRelaxed: boolean;
   experiments: ExperimentArms;
@@ -176,6 +198,7 @@ export type RouteInputs = {
   quotaAgeMs: number | null;
 };
 export type RouteRecord = {
+  constraints?: RoutingConstraints;
   version: typeof ROUTE_RECORD_VERSION;
   kind: RouteKind;
   pick: string;
@@ -284,11 +307,11 @@ export function chooseCodexSandbox(options: {
   return { sandbox: options.configuredSandbox, usesNetworkAccess: false };
 }
 
-function toRouteCandidate(
-  config: Config,
-  { id, harness, model, efforts }: ModelConfig,
-): RouteCandidate {
+function toRouteCandidate(config: Config, entry: ModelConfig): RouteCandidate {
+  const { id, harness, model, efforts } = entry;
   return {
+    vendor: normalizeModel(entry).vendor,
+    family: normalizeModel(entry).family,
     id,
     harness,
     model,
@@ -671,6 +694,8 @@ function scopeExclusionReason(
   candidate: RouteCandidate,
   options: RouteOptions,
 ): string | null {
+  if (options.readOnly && candidate.harness === "pi")
+    return "read-only roles require Claude or Codex";
   if (options.claudeOnly && candidate.harness !== "claude")
     return "the tool flags need a Claude model";
   if (options.harnessOnly && candidate.harness !== options.harnessOnly)
@@ -696,8 +721,7 @@ function strongerCandidates(
   const previousTier = tierOf(previous.modelId);
   return candidates.flatMap((candidate) => {
     if (candidate.id === previous.modelId) {
-      const effortRank = (effort: string) =>
-        ESCALATION_EFFORT_ORDER.indexOf(effort);
+      const effortRank = (effort: string) => EFFORT_ORDER.indexOf(effort);
       // Lowest first, so the smallest step up is the default when Jev asks for less.
       const higherEfforts = candidate.efforts
         .filter((effort) => isStrongerEffort(effort, previous.effort))
@@ -770,7 +794,9 @@ export async function route(
   options: RouteOptions,
   deps: RouteDeps,
 ): Promise<RouteDryRun | RouteRecord> {
-  const config = deps.config;
+  const config = normalizeConfig(deps.config);
+  options = await resolveRole(options, config);
+  const constraints = routingConstraints(options);
   const cwd = options.cwd ?? process.cwd();
   const [detection, quotaRead, preferenceSource] = await Promise.all([
     deps.doctor(config),
@@ -797,7 +823,39 @@ export async function route(
     deps.fetch,
   );
   const excluded: Exclusion[] = [];
-  const scoped = configuredCandidates.filter((candidate) => {
+  const constrained = constrainCandidates(
+    configuredCandidates,
+    options,
+    config,
+  );
+  if (
+    !constrained.length &&
+    (options.excludeVendor?.length || options.distinctFrom?.length)
+  )
+    throw new NoCandidatesError(
+      `No candidates survive constraints: ${constraintDescription(options)}`,
+    );
+  const scoped = constrained.filter((candidate) => {
+    const tier = config.models.find(({ id }) => id === candidate.id)?.tier;
+    if (
+      options.minimumTier !== undefined &&
+      (tier === undefined || tier < options.minimumTier)
+    ) {
+      excluded.push({
+        id: candidate.id,
+        reason: `minimum tier ${options.minimumTier}; model tier ${tier ?? "missing"}`,
+        kind: "scope",
+      });
+      return false;
+    }
+    if (!supportsRoleEffort(options, candidate.efforts)) {
+      excluded.push({
+        id: candidate.id,
+        reason: effortConstraintReason(options),
+        kind: "scope",
+      });
+      return false;
+    }
     const scopeReason = scopeExclusionReason(candidate, options);
     const confidentialReason = confidentialExclusionReason(
       candidate,
@@ -832,7 +890,50 @@ export async function route(
           kind: "escalation" as const,
         })),
     );
-  const limits = applyQuotaLimits(escalated, quota, config.rules);
+  const paceOverrideCandidates = new Set<string>();
+  const quotaEligible =
+    options.seatSelection && options.vendorSpread
+      ? escalated.filter((candidate) => {
+          const reason = quotaLimitReason(candidate, quota, config.rules);
+          if (reason)
+            excluded.push({ id: candidate.id, reason, kind: "quota" });
+          return !reason;
+        })
+      : escalated;
+  const unusedVendors = options.usedSeatVendors?.length
+    ? quotaEligible.filter(
+        ({ vendor }) => !options.usedSeatVendors?.includes(vendor),
+      )
+    : [];
+  const spreading = Boolean(
+    options.seatSelection && options.vendorSpread && unusedVendors.length,
+  );
+  const spreadEligible = spreading ? unusedVendors : quotaEligible;
+  const seatEligible = options.seatSelection
+    ? spreadEligible.filter((candidate) => {
+        const imbalance = poolImbalance(candidate.harness, quota, [
+          ...new Set(quotaEligible.map(({ harness }) => harness)),
+        ]);
+        if (!imbalance) return true;
+        if (spreading) {
+          paceOverrideCandidates.add(candidate.id);
+          return true;
+        }
+        excluded.push({
+          id: candidate.id,
+          reason: `seat balance: ${candidate.harness} is over pace while ${imbalance.otherHarness} has reserve`,
+          kind: "quota",
+        });
+        return false;
+      })
+    : spreadEligible;
+  const spreadWarningsFor = (candidate: RouteCandidate) =>
+    paceOverrideCandidates.has(candidate.id)
+      ? [
+          `Vendor spread selected unused vendor ${candidate.vendor} over pace balance`,
+        ]
+      : [];
+  const limits = applyQuotaLimits(seatEligible, quota, config.rules);
   excluded.push(...limits.excluded);
   const candidates = limits.eligible;
   const experiments = drawExperiments(
@@ -861,21 +962,26 @@ export async function route(
       : {}),
   };
   if (candidates.length === 0 && options.harnessOnly)
-    throw new Error(
-      `No route candidates available for harness ${options.harnessOnly}`,
+    throw new NoCandidatesError(
+      `No route candidates available for harness ${options.harnessOnly}${options.role || options.effort ? `; ${effortConstraintReason(options)}; minimum tier ${options.minimumTier ?? "none"}` : ""}`,
     );
   if (options.dryRun)
     return {
       ...state,
+      constraints,
       excluded,
       limitsRelaxed: limits.limitsRelaxed,
       experiments,
     };
+  if (candidates.length === 0 && options.minimumTier !== undefined)
+    throw new NoCandidatesError(
+      `No route candidates available; minimum tier ${options.minimumTier}; ${constraintDescription(options)}`,
+    );
   if (candidates.length === 0)
-    throw new Error(
+    throw new NoCandidatesError(
       options.confined
         ? "confined mode needs Claude or verified Codex; none is available"
-        : "No route candidates available",
+        : `No route candidates available; ${constraintDescription(options)}; ${effortConstraintReason(options)}`,
     );
   const providersWithoutQuota = quota
     ? Object.keys(quota).filter(
@@ -897,6 +1003,7 @@ export async function route(
   ];
   const base = {
     version: ROUTE_RECORD_VERSION,
+    constraints,
     candidates: candidates.map(({ id }) => id),
     availableModels: detection.availableModels,
     excluded,
@@ -938,9 +1045,11 @@ export async function route(
       );
     // Judged over the candidates before quota limits, so a full pool cannot erase the tier or taste requirement.
     const judgment = answers.judgments
-      ? judgmentPick(escalated, answers.judgments, config, quota)
+      ? judgmentPick(seatEligible, answers.judgments, config, quota)
       : { pick: null, limitsRelaxed: false };
-    const judgmentsCandidate = escalated.find(({ id }) => id === judgment.pick);
+    const judgmentsCandidate = seatEligible.find(
+      ({ id }) => id === judgment.pick,
+    );
     const usesJudgments =
       policy === ROUTE_POLICY_JUDGMENTS && judgmentsCandidate !== undefined;
     const policyRelaxed = policy === ROUTE_POLICY_JUDGMENTS && !usesJudgments;
@@ -949,6 +1058,15 @@ export async function route(
       usesJudgments && judgmentsCandidate
         ? judgmentsCandidate
         : weightedCandidate;
+    if (
+      options.effort &&
+      previous &&
+      picked.id === previous.modelId &&
+      !isStrongerEffort(options.effort, previous.effort)
+    )
+      throw new EffortEscalationError(
+        `--effort ${options.effort} is not stronger than the previous attempt (${previous.modelId}@${previous.effort}); pass a higher effort or drop --effort`,
+      );
     const pickWithEffort = (candidate: RouteCandidate) => {
       const escalatingSameModel =
         candidate.id === previous?.modelId &&
@@ -956,7 +1074,7 @@ export async function route(
       const effort = escalatingSameModel
         ? candidate.efforts[0]
         : clampEffort(candidate.efforts, answers.effort.choice);
-      return `${candidate.id}@${effort}`;
+      return `${candidate.id}@${roleEffort(options, candidate.efforts, effort)}`;
     };
     const shadowPick = (candidate: RouteCandidate | undefined) =>
       candidate ? pickWithEffort(candidate) : null;
@@ -1003,7 +1121,7 @@ export async function route(
       lowConfidence,
       limitsRelaxed: limits.limitsRelaxed || judgmentLimitsRelaxed,
       policyRelaxed,
-      warnings: policyWarnings,
+      warnings: [...policyWarnings, ...spreadWarningsFor(picked)],
       inputs: {
         ...inputs,
         jevServedModel: answers.servedModel,
@@ -1016,13 +1134,14 @@ export async function route(
           candidates.find(({ id }) => id === answers.model.choice),
         ),
         weighted: pickWithEffort(weightedCandidate),
-        fixedDefault: config.defaultModelId
+        fixedDefault: candidates.some(({ id }) => id === config.defaultModelId)
           ? `${config.defaultModelId}@${config.defaultEffort}`
           : null,
         judgments: shadowPick(judgmentsCandidate),
       },
     };
   } catch (error) {
+    if (error instanceof EffortEscalationError) throw error;
     const fallback = fallbackCandidate(
       candidates,
       config.defaultModelId,
@@ -1034,7 +1153,7 @@ export async function route(
     return {
       ...base,
       kind: "fallback",
-      pick: `${fallback.id}@${fallbackEffort}`,
+      pick: `${fallback.id}@${roleEffort(options, fallback.efforts, fallbackEffort)}`,
       confidence: null,
       probabilities: {},
       effortProbabilities: {},
@@ -1053,7 +1172,7 @@ export async function route(
       weightedScores: {},
       tiltChanged: false,
       lowConfidence: false,
-      warnings: [],
+      warnings: spreadWarningsFor(fallback),
       inputs: {
         ...inputs,
         jevServedModel: null,
@@ -1075,8 +1194,19 @@ export async function pinnedRoute(
   options: RouteOptions,
   deps: RouteDeps,
 ): Promise<RouteRecord> {
-  const config = deps.config;
+  const config = normalizeConfig(deps.config);
+  options = await resolveRole(options, config);
+  options = {
+    ...options,
+    minimumTier: undefined,
+    sources: { ...options.sources, minimumTier: "flag" },
+  };
   const candidate = toRouteCandidate(config, model);
+  if (!constrainCandidates([candidate], options, config).length)
+    throw new Error(
+      `${model.id} pin violates constraints: ${constraintDescription(options)}`,
+    );
+  effort = roleEffort(options, candidate.efforts, effort);
   const confidentiality = await confidentialContext(
     config,
     options.cwd ?? process.cwd(),
@@ -1097,6 +1227,7 @@ export async function pinnedRoute(
   const warnings = pinWarnings(candidate, quota, config);
   return {
     version: ROUTE_RECORD_VERSION,
+    constraints: routingConstraints(options),
     kind: "pinned",
     pick: `${model.id}@${effort}`,
     confidence: null,
@@ -1133,5 +1264,137 @@ export async function pinnedRoute(
       quotaLatencyMs,
       quotaAgeMs,
     },
+  };
+}
+
+export function routingConstraints(options: RouteOptions): RoutingConstraints {
+  const {
+    role,
+    excludeVendor,
+    distinctFrom,
+    distinctBy,
+    effort,
+    hint,
+    seats,
+    isolation,
+    base,
+    readOnly,
+    vendorSpread,
+    minimumTier,
+    sources,
+  } = options;
+  const effectiveSources = { ...sources };
+  const values = {
+    role,
+    excludeVendor: excludeVendor ? [...excludeVendor] : undefined,
+    distinctFrom: distinctFrom ? [...distinctFrom] : undefined,
+    distinctBy: distinctBy ?? DEFAULT_DISTINCT_BY,
+    effort,
+    hint,
+    seats,
+    isolation,
+    base,
+    readOnly,
+    vendorSpread,
+    minimumTier,
+  };
+  for (const key of Object.keys(values) as (keyof typeof values)[]) {
+    if (values[key] !== undefined)
+      effectiveSources[key] ??=
+        key === "distinctBy" && distinctBy === undefined ? "default" : "flag";
+  }
+  if (role && effort === undefined) effectiveSources.effortFloor = "role";
+  return {
+    ...values,
+    ...(role && effort === undefined
+      ? { effortFloor: ROLE_DEFAULTS[role].effort }
+      : {}),
+    sources: effectiveSources,
+  };
+}
+
+export async function routeSeats(
+  prompt: string,
+  options: RouteOptions,
+  deps: RouteDeps,
+): Promise<{
+  picks: (RouteRecord | RouteDryRun)[];
+  warnings: string[];
+  requested: number;
+  returned: number;
+}> {
+  options = await resolveRole(options, deps.config);
+  const requested = options.seats ?? 1;
+  if (!Number.isSafeInteger(requested) || requested < 1)
+    throw new Error("--seats must be a positive integer");
+  if (options.dryRun)
+    throw new Error("--seats cannot be combined with --dry-run");
+  const detection = await deps.doctor(deps.config);
+  const quota: QuotaReading = deps.config.quota.enabled
+    ? await deps.getQuota()
+    : { quota: { error: "quota disabled" }, ageMs: 0 };
+  const jointDeps = {
+    ...deps,
+    doctor: async () => detection,
+    getQuota: async () => quota,
+  };
+  const picks: RouteRecord[] = [];
+  const usedSeatVendors: string[] = [];
+  const distinctFrom = [...(options.distinctFrom ?? [])];
+  for (let seat = 0; seat < requested; seat++) {
+    let result: RouteRecord | RouteDryRun;
+    try {
+      result = await route(
+        prompt,
+        {
+          ...options,
+          distinctFrom: [...distinctFrom],
+          seatSelection: true,
+          usedSeatVendors,
+        },
+        jointDeps,
+      );
+    } catch (error) {
+      if (!(error instanceof NoCandidatesError) || !picks.length) throw error;
+      break;
+    }
+    if (!("pick" in result))
+      throw new Error("Cannot select seats from dry run");
+    picks.push(result);
+    const selectedModel = normalizeConfig(deps.config).models.find(
+      ({ id }) => id === result.pick.split("@")[0],
+    );
+    if (selectedModel) usedSeatVendors.push(selectedModel.vendor);
+    distinctFrom.push(result.pick.split("@")[0]);
+  }
+  const selectedIds = picks.map(({ pick }) => pick.split("@")[0]);
+  for (const [index, pick] of picks.entries()) {
+    pick.constraints = routingConstraints({
+      ...options,
+      distinctFrom: [
+        ...(options.distinctFrom ?? []),
+        ...selectedIds.filter((_, otherIndex) => otherIndex !== index),
+      ],
+    });
+  }
+  const vendorWarnings =
+    options.vendorSpread && requested > 1 && new Set(usedSeatVendors).size < 2
+      ? [
+          "Vendor spread could not cover more than one vendor under the routing constraints and quota limits",
+        ]
+      : [];
+  for (const pick of picks) pick.warnings.push(...vendorWarnings);
+  return {
+    picks,
+    requested,
+    returned: picks.length,
+    warnings: [
+      ...vendorWarnings,
+      ...(picks.length < requested
+        ? [
+            `Seat shortfall: requested ${requested}, returned ${picks.length}; distinct-by=${options.distinctBy ?? DEFAULT_DISTINCT_BY} exhausted under ${constraintDescription(options)}`,
+          ]
+        : []),
+    ],
   };
 }

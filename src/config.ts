@@ -1,4 +1,4 @@
-import { mkdir, readFile, writeFile } from "node:fs/promises";
+import { mkdir, readFile, realpath, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { configDir } from "./paths.ts";
 import { isMissingFile } from "./files.ts";
@@ -55,6 +55,31 @@ export const MODEL_TRAIT_DEFAULTS: {
 ];
 
 export type HarnessName = "claude" | "codex" | "pi";
+export const OPENROUTER_PROVIDER_PREFIX = "openrouter/";
+export const HARNESS_VENDORS: Record<HarnessName, string | undefined> = {
+  claude: "anthropic",
+  codex: "openai",
+  pi: undefined,
+};
+export type NormalizedModel = ModelConfig & { vendor: string; family: string };
+export type NormalizedConfig = Omit<Config, "models"> & {
+  models: NormalizedModel[];
+};
+const normalizedModels = new WeakMap<ModelConfig, NormalizedModel>();
+
+export function normalizeModel(model: ModelConfig): NormalizedModel {
+  const cached = normalizedModels.get(model);
+  if (cached) return cached;
+  const normalized = { ...model, ...modelIdentity(model) };
+  normalizedModels.set(model, normalized);
+  normalizedModels.set(normalized, normalized);
+  return normalized;
+}
+
+export function normalizeConfig(config: Config): NormalizedConfig {
+  return { ...config, models: config.models.map(normalizeModel) };
+}
+
 export type HarnessConfig = {
   enabled: boolean;
   auth?: "subscription" | "api-key";
@@ -70,6 +95,8 @@ export type ModelConfig = {
   harness: HarnessName;
   model: string;
   efforts: string[];
+  vendor?: string;
+  family?: string;
   tier?: number;
   taste?: boolean;
 };
@@ -185,19 +212,60 @@ export function jevApiKeyEnv(config: Config): string {
   return TYPESAFE_API_KEY_ENV;
 }
 
-function withModelTraitDefaults(model: ModelConfig): ModelConfig {
+export function modelIdentity(model: ModelConfig): {
+  vendor: string;
+  family: string;
+} {
+  const isOpenRouter = model.model.startsWith(OPENROUTER_PROVIDER_PREFIX);
+  const providerPath = model.model
+    .slice(OPENROUTER_PROVIDER_PREFIX.length)
+    .split("/");
+  const derivedVendor =
+    isOpenRouter && providerPath.length >= 2 && providerPath[1]
+      ? providerPath[0]
+      : undefined;
+  const vendor =
+    model.vendor ?? HARNESS_VENDORS[model.harness] ?? derivedVendor;
+  const tokens = model.model.split(/[^a-z0-9]+/);
+  const family =
+    model.family ??
+    MODEL_TRAIT_DEFAULTS.find(({ match }) => tokens.includes(match))?.match ??
+    (HARNESS_VENDORS[model.harness] ? model.model : undefined);
+  if (!vendor)
+    throw new Error(
+      `${model.id}: missing vendor; declare vendor or use openrouter/<vendor>/<model>`,
+    );
+  if (!family)
+    throw new Error(
+      `${model.id}: missing family; declare family for an unknown model line`,
+    );
+  if (
+    typeof vendor !== "string" ||
+    !/^[a-z][a-z0-9-]*$/.test(vendor) ||
+    typeof family !== "string" ||
+    !family.length
+  )
+    throw new Error(`Invalid vendor or family for ${model.id}`);
+  return { vendor, family };
+}
+
+function withModelTraitDefaults(model: ModelConfig): NormalizedModel {
+  const normalized = normalizeModel(model);
+  model = normalized;
   const defaults = MODEL_TRAIT_DEFAULTS.find(({ match }) =>
-    model.model.includes(match),
+    model.model.split(/[^a-z0-9]+/).includes(match),
   );
-  if (!defaults) return model;
-  return {
-    ...model,
+  if (!defaults) return normalized;
+  const configured = {
+    ...normalized,
     tier: model.tier ?? defaults.tier,
     ...(model.taste === undefined && defaults.taste ? { taste: true } : {}),
   };
+  normalizedModels.set(configured, configured);
+  return configured;
 }
 
-export async function loadConfig(): Promise<Config> {
+export async function loadConfig(): Promise<NormalizedConfig> {
   try {
     const saved = JSON.parse(await readFile(configPath(), "utf8"));
     const confidentialExcludedModels =
@@ -254,7 +322,8 @@ export async function loadConfig(): Promise<Config> {
       },
     };
   } catch (error) {
-    if (isMissingFile(error)) return structuredClone(DEFAULT_CONFIG);
+    if (isMissingFile(error))
+      return normalizeConfig(structuredClone(DEFAULT_CONFIG));
     throw error;
   }
 }
@@ -265,5 +334,9 @@ export function harnessBinary(config: Config, harness: HarnessName): string {
 
 export async function saveConfig(config: Config): Promise<void> {
   await mkdir(configDir(), { recursive: true });
-  await writeFile(configPath(), `${JSON.stringify(config, null, 2)}\n`);
+  const destination = await realpath(configPath()).catch((error: unknown) => {
+    if (isMissingFile(error)) return configPath();
+    throw error;
+  });
+  await writeFile(destination, `${JSON.stringify(config, null, 2)}\n`);
 }

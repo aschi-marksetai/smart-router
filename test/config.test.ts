@@ -8,6 +8,7 @@ import {
   DEFAULT_CONFIG,
   jevApiKeyEnv,
   loadConfig,
+  normalizeConfig,
   saveConfig,
 } from "../src/config.ts";
 
@@ -27,10 +28,10 @@ test("loads the empty default and round-trips config", async () => {
   const directory = await mkdtemp(join(tmpdir(), "smart-router-config-"));
   temporaryDirectories.push(directory);
   process.env[CONFIG_DIRECTORY_ENV] = directory;
-  expect(await loadConfig()).toEqual(DEFAULT_CONFIG);
+  expect(await loadConfig()).toEqual(normalizeConfig(DEFAULT_CONFIG));
   const config = { ...DEFAULT_CONFIG, defaultModelId: "codex:gpt-5.6-terra" };
   await saveConfig(config);
-  expect(await loadConfig()).toEqual(config);
+  expect(await loadConfig()).toEqual(normalizeConfig(config));
 });
 
 test("Jev key follows the provider unless overridden", () => {
@@ -206,4 +207,46 @@ test("the default Jev model is a pinned version named for the provider", async (
     JSON.stringify({ jev: { provider: "openrouter", model: "jev-latest" } }),
   );
   expect((await loadConfig()).jev.model).toBe("jev-latest");
+});
+
+test("config identity rejects ambiguous Pi paths and matches families by tokens", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "smart-router-identity-"));
+  temporaryDirectories.push(directory);
+  process.env[CONFIG_DIRECTORY_ENV] = directory;
+  const model = {
+    id: "pi:example/solar",
+    harness: "pi" as const,
+    model: "example/solar",
+    efforts: ["high"],
+  };
+  await saveConfig({ ...DEFAULT_CONFIG, models: [model] });
+  await expect(loadConfig()).rejects.toThrow(
+    "pi:example/solar: missing vendor",
+  );
+  await saveConfig({
+    ...DEFAULT_CONFIG,
+    models: [{ ...model, vendor: "example" }],
+  });
+  await expect(loadConfig()).rejects.toThrow(
+    "pi:example/solar: missing family",
+  );
+  await saveConfig({
+    ...DEFAULT_CONFIG,
+    models: [
+      { ...model, vendor: "example", family: "solar" },
+      {
+        id: "codex:solar",
+        harness: "codex",
+        model: "solar",
+        efforts: ["high"],
+      },
+    ],
+  });
+  const normalized = await loadConfig();
+  expect(normalized.models[0]).toMatchObject({
+    vendor: "example",
+    family: "solar",
+  });
+  expect(normalized.models[1].family).toBe("solar");
+  expect(normalized.models[1].tier).toBeUndefined();
 });

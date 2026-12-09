@@ -1,3 +1,4 @@
+import { roleSkillSection } from "./roles.ts";
 import { copyFile, mkdir, readFile, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join } from "node:path";
@@ -24,7 +25,10 @@ export type InstallResult = {
 async function writeSkill(directory: string): Promise<string> {
   const skillPath = join(directory, SKILL_DIRECTORY, SKILL_FILE);
   await mkdir(join(directory, SKILL_DIRECTORY), { recursive: true });
-  await writeFile(skillPath, skill);
+  await writeFile(
+    skillPath,
+    skill.replace("{{ROLE_DEFAULTS}}", roleSkillSection()),
+  );
   return skillPath;
 }
 

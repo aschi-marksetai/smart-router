@@ -1,3 +1,4 @@
+import { roleSkillSection, ROLE_DEFAULTS } from "../src/roles.ts";
 import { restoreEnvironmentVariable } from "./environment.ts";
 import { expect, test } from "bun:test";
 import { lstatSync, readdirSync } from "node:fs";
@@ -53,8 +54,19 @@ test("install writes the skill for Claude Code and Codex and adds the Codex guar
       codexHookAdded: true,
       codexHooksBackup: null,
     });
-    expect(await readFile(installed.skillPath, "utf8")).toBe(skill);
-    expect(await readFile(installed.codexSkillPath, "utf8")).toBe(skill);
+    expect(await readFile(installed.skillPath, "utf8")).toBe(
+      skill.replace("{{ROLE_DEFAULTS}}", roleSkillSection()),
+    );
+    expect(await readFile(installed.codexSkillPath, "utf8")).toBe(
+      await readFile(installed.skillPath, "utf8"),
+    );
+    const installedContent = await readFile(installed.skillPath, "utf8");
+    expect(installedContent).not.toContain("{{ROLE_DEFAULTS}}");
+    for (const [role, defaults] of Object.entries(ROLE_DEFAULTS)) {
+      expect(installedContent).toContain(
+        `| ${role} | ${defaults.hint} | ${defaults.effort} |`,
+      );
+    }
     const guardEntry = {
       matcher: CODEX_GUARD_MATCHER,
       hooks: [{ type: "command", command: CODEX_GUARD_COMMAND, timeout: 6 }],

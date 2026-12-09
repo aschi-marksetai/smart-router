@@ -220,3 +220,5 @@ T3 threads waiting for an answer report `needsInput: true`; `wait` exits 2 so th
 A T3 child's own smart-router spawns do not inherit depth limits.
 
 A foreground owner suspended for over two minutes after its child exits can lose its result when the sweep completes the session from the log.
+
+Routing accepts `--role <role>`, repeatable `--exclude-vendor <vendor>` and `--distinct-from <harness:model>`, and `--distinct-by model|family|vendor` (default family). `route --seats N` returns distinct panel picks; `route --launch` adds a handle per pick and passes through `--isolation worktree` and `--base <ref>`. Spawn runs one worker and rejects explicit `--seats`. For N swarm workers, route once with `--role swarm-worker` and reuse its pick. Explicit hint, effort and exclusion flags override role defaults.

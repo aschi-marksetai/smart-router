@@ -1,4 +1,6 @@
 #!/usr/bin/env bun
+import { inheritConstraints } from "./constraints.ts";
+import { resolveRole, DISTINCT_BY_VALUES } from "./roles.ts";
 import { attachT3Session, sendT3Session, t3Result, T3_NO_LOG } from "./t3.ts";
 import {
   armWake,
@@ -100,6 +102,7 @@ import {
   pinnedRoute,
   previousAttemptFrom,
   route,
+  routeSeats,
   shouldUseClaudeBrowser,
   type RouteOptions,
   type RouteRecord,
@@ -175,6 +178,7 @@ type SpawnOptions = RouteOptions & {
   phase?: string;
 };
 type PassthroughOptions = {
+  readOnly?: boolean;
   events?: boolean;
   permissionMode?: string;
   browser?: boolean;
@@ -217,8 +221,9 @@ const LABEL_FLAG = "--label";
 const PHASE_FLAG = "--phase";
 const DISPLAY_NAME_MAX_LENGTH = 80;
 // Claude Code permission modes from the one that allows least to the one that allows most.
+const READ_ONLY_PERMISSION_MODE = "plan";
 const PERMISSION_MODES_NARROWEST_FIRST = [
-  "plan",
+  READ_ONLY_PERMISSION_MODE,
   "default",
   "acceptEdits",
   "bypassPermissions",
@@ -699,7 +704,8 @@ async function buildLaunch(
     inheritedSandbox ??
     chooseCodexSandbox({
       configuredSandbox: config.spawn.codexSandbox,
-      callerSandbox: options.confined ? "read-only" : options.sandbox,
+      callerSandbox:
+        options.confined || options.readOnly ? "read-only" : options.sandbox,
       autoSandbox: config.spawn.autoSandbox,
       allowFullAccess: config.spawn.allowFullAccess,
       codexLocalhostNeedsNetwork: config.spawn.codexLocalhostNeedsNetwork,
@@ -736,6 +742,10 @@ async function buildLaunch(
     sandboxChoice,
     // What the run was given, saved on the session so a resume or an audit can read it back.
     sessionSettings: {
+      permissionMode:
+        options.readOnly && selected.harness === "claude"
+          ? READ_ONLY_PERMISSION_MODE
+          : undefined,
       browser,
       sandbox: sandboxChoice?.sandbox,
       usesNetworkAccess: sandboxChoice?.usesNetworkAccess,
@@ -799,63 +809,113 @@ async function routeCommand(
   const harnessOnly = autoHarness(options.model);
   if (options.model && !harnessOnly)
     throw new Error("route --model must be harness:auto");
-  const result = await route(
-    prompt,
-    { ...options, harnessOnly, ...retryRouteOptions(retry) },
-    deps.routeDeps(config),
+  options = await resolveRole(
+    {
+      ...options,
+      ...inheritConstraints(retry?.original.route?.constraints, options),
+      ...retryRouteOptions(retry),
+      ...(retry ? { seats: undefined } : {}),
+    },
+    config,
   );
-  let output: unknown = result;
-  if (options.launch) {
-    if (!("pick" in result))
-      throw new Error("--launch cannot be combined with --dry-run");
-    if (needsStoppingPoint(config, result))
-      throw new Error(
-        `${result.pick.split("@", 1)[0]} needs a stated stopping point: add success criteria and where to stop to the prompt, then call route --launch again`,
-      );
-    const selected = parsePick(result.pick);
-    const launch = await buildLaunch(
-      prompt,
-      selected,
-      options,
-      config,
-      result,
-      retry,
+  if (retry) options = { ...options, seats: undefined };
+  if (options.isolation !== undefined && options.isolation !== "worktree")
+    throw new Error("--isolation must be worktree");
+  if (
+    (options.sources?.isolation === "flag" || options.base) &&
+    !options.launch
+  )
+    throw new Error("--isolation and --base require route --launch");
+  const routeOptions = { ...options, harnessOnly };
+  const panel =
+    options.seats !== undefined
+      ? await routeSeats(prompt, routeOptions, deps.routeDeps(config))
+      : undefined;
+  const results = panel?.picks ?? [
+    await route(prompt, routeOptions, deps.routeDeps(config)),
+  ];
+  const outputs: unknown[] = [];
+  const registeredHandles: string[] = [];
+  if (options.launch)
+    for (const result of results) {
+      if (!("pick" in result))
+        throw new Error("--launch cannot be combined with --dry-run");
+      if (needsStoppingPoint(config, result))
+        throw new Error(
+          `${result.pick.split("@", 1)[0]} needs a stated stopping point: add success criteria and where to stop to the prompt, then call route --launch again`,
+        );
+    }
+  try {
+    for (const result of results) {
+      let output: unknown = result;
+      if (options.launch) {
+        if (!("pick" in result))
+          throw new Error("--launch cannot be combined with --dry-run");
+        if (needsStoppingPoint(config, result))
+          throw new Error(
+            `${result.pick.split("@", 1)[0]} needs a stated stopping point: add success criteria and where to stop to the prompt, then call route --launch again`,
+          );
+        const selected = parsePick(result.pick);
+        const launch = await buildLaunch(
+          prompt,
+          selected,
+          options,
+          config,
+          result,
+          retry,
+        );
+        const session = await withSessionsLock(() =>
+          createSession({
+            ...selected,
+            ...launch.sessionSettings,
+            ...retrySessionFields(retry),
+            runner: "t3",
+            t3ThreadId: "",
+            status: SESSION_STATUS.launched,
+            cwd: resolve(options.cwd ?? process.cwd()),
+            prompt,
+            label: parseDisplayName(options.label, LABEL_FLAG),
+            phase: parseDisplayName(options.phase, PHASE_FLAG),
+            parentHandle: process.env[HANDLE_ENVIRONMENT_VARIABLE],
+            depth: currentDepth() + 1,
+            route: result,
+          }),
+        );
+        registeredHandles.push(session.handle);
+        launch.prompt += `\n\nYour smart-router handle is ${session.handle}.\n${delegateWaitingNote(selected.harness, session.handle)}`;
+        output = {
+          ...result,
+          launch: {
+            ...selected,
+            handle: session.handle,
+            prompt: launch.prompt,
+            sandbox: launch.sandbox ?? null,
+            browser: launch.sessionSettings.browser,
+            ...(options.isolation ? { isolation: options.isolation } : {}),
+            ...(options.base ? { base: options.base } : {}),
+            ...(options.readOnly ? { readOnly: true } : {}),
+            ...(launch.sessionSettings.permissionMode
+              ? { permissionMode: launch.sessionSettings.permissionMode }
+              : {}),
+          },
+        };
+      }
+      outputs.push(output);
+    }
+  } catch (error) {
+    throw new Error(
+      `${error instanceof Error ? error.message : String(error)}; already registered handles: ${registeredHandles.join(", ") || "none"}`,
     );
-    const session = await withSessionsLock(() =>
-      createSession({
-        ...selected,
-        ...launch.sessionSettings,
-        ...retrySessionFields(retry),
-        runner: "t3",
-        t3ThreadId: "",
-        status: SESSION_STATUS.launched,
-        cwd: resolve(options.cwd ?? process.cwd()),
-        prompt,
-        label: parseDisplayName(options.label, LABEL_FLAG),
-        phase: parseDisplayName(options.phase, PHASE_FLAG),
-        parentHandle: process.env[HANDLE_ENVIRONMENT_VARIABLE],
-        depth: currentDepth() + 1,
-        route: result,
-      }),
-    );
-    launch.prompt += `\n\nYour smart-router handle is ${session.handle}.\n${delegateWaitingNote(selected.harness, session.handle)}`;
-    output = {
-      ...result,
-      launch: {
-        ...selected,
-        handle: session.handle,
-        prompt: launch.prompt,
-        sandbox: launch.sandbox ?? null,
-        browser: launch.sessionSettings.browser,
-      },
-    };
   }
-  deps.stdout(`${JSON.stringify(output)}\n`);
-  if ("pick" in result) printRouteNotes(result, deps);
+  const first = results[0];
+  if (first && "pick" in first) printRouteNotes(first, deps);
   await printUpdateNotice(
     config,
-    "availableModels" in result ? result.availableModels : [],
+    first && "availableModels" in first ? first.availableModels : [],
     deps,
+  );
+  deps.stdout(
+    `${JSON.stringify(panel ? { ...panel, picks: outputs } : outputs[0])}\n`,
   );
   deps.stderr(
     `${options.dryRun ? "Route dry run completed" : "Route selected"}\n`,
@@ -869,10 +929,27 @@ async function spawnCommand(
   deps: CliDeps,
   retry?: RetryContext,
 ): Promise<void> {
+  if (options.seats !== undefined)
+    throw new Error(
+      "--seats is supported by route --seats; callers run the seats",
+    );
   const label = parseDisplayName(options.label, LABEL_FLAG);
   const phase = parseDisplayName(options.phase, PHASE_FLAG);
   await sweepSessions();
   const config = await loadConfig();
+  options = await resolveRole(
+    {
+      ...options,
+      ...inheritConstraints(retry?.original.route?.constraints, options),
+      ...retryRouteOptions(retry),
+      ...(retry ? { seats: undefined } : {}),
+    },
+    config,
+  );
+  if (retry) options = { ...options, seats: undefined };
+  if (options.isolation === "worktree" && options.worktree === undefined)
+    options = { ...options, worktree: true };
+
   const harnessOnly = autoHarness(options.model);
   const directModel = options.model && !harnessOnly;
   if (
@@ -922,6 +999,7 @@ async function spawnCommand(
       effort,
     };
     routeResult = await pinnedRoute(pinnedModel, effort, options, routeDeps);
+    selected = parsePick(routeResult.pick);
     if (routeResult.warnings.length)
       await appendAuditLine(PIN_WARNINGS_LOG, {
         ts: new Date(deps.now()).toISOString(),
@@ -940,6 +1018,7 @@ async function spawnCommand(
         confinedCodexAvailable,
         confinedCodexFailure,
         ...retryRouteOptions(retry),
+        ...(retry ? { seats: undefined } : {}),
       },
       routeDeps,
     );
@@ -968,6 +1047,20 @@ async function spawnCommand(
       routeResult.pick = `${selected.harness}:${selected.model}@${selected.effort}`;
     }
   }
+  if (options.seats !== undefined)
+    routeResult.warnings.push(
+      `Role requests ${options.seats} seats; spawn runs one worker, use route --seats ${options.seats}`,
+    );
+  if (options.isolation && (selected.harness === "pi" || options.confined))
+    routeResult.warnings.push(
+      "Role worktree isolation is unavailable for this spawn; use route --launch --isolation worktree",
+    );
+  if (options.base)
+    routeResult.warnings.push(
+      `Spawn cannot apply inherited base ${options.base}; use route --launch with a surface that supports base refs`,
+    );
+  if (options.readOnly && selected.harness === "pi")
+    throw new Error("Read-only roles require Claude or Codex");
   if (needsStoppingPoint(config, routeResult)) {
     const modelId = routeResult.pick.split("@", 1)[0];
     throw new Error(
@@ -1014,7 +1107,7 @@ async function spawnCommand(
     disallowedTools: options.disallowedTools,
     mcpConfig: options.mcpConfig,
     strictMcpConfig: options.strictMcpConfig,
-    permissionMode: options.permissionMode,
+    permissionMode: options.permissionMode ?? launchSettings.permissionMode,
   };
   deps.stderr(
     `Routed to ${selected.harness}:${selected.model}@${selected.effort}${confidenceNote}${sandboxNote}\n`,
@@ -1531,7 +1624,7 @@ async function statsCommand(
 }
 
 async function printUpdateNotice(
-  config: Awaited<ReturnType<typeof loadConfig>>,
+  config: Config,
   availableModels: string[] = [],
   deps: CliDeps,
 ): Promise<void> {
@@ -1835,7 +1928,7 @@ async function runSteerableForeground(
 async function harnessOptionsFor(
   selected: Pick | Session,
   cwd: string,
-  config: Awaited<ReturnType<typeof loadConfig>>,
+  config: Config,
   options: PassthroughOptions & { worktree?: boolean },
   deps: CliDeps,
 ): Promise<HarnessOptions> {
@@ -1904,6 +1997,9 @@ async function harnessOptionsFor(
     worktree: options.worktree,
     claudePermissionMode:
       options.permissionMode ??
+      (options.readOnly && selected.harness === "claude"
+        ? READ_ONLY_PERMISSION_MODE
+        : undefined) ??
       ("permissionMode" in selected ? selected.permissionMode : undefined) ??
       config.spawn.claudePermissionMode,
     browser: options.browser || ("browser" in selected && selected.browser),
@@ -2246,8 +2342,34 @@ async function pruneCommand(
   return printResult(deps, { removed }, "Sessions pruned");
 }
 
-function withSpawnOptions(command: Command): Command {
+function withRoutingOptions(command: Command): Command {
   return command
+    .option(
+      "--exclude-vendor <vendor>",
+      "Excluded vendor (repeatable)",
+      (value: string, previous: string[] = []) => [...previous, value],
+    )
+    .option(
+      "--distinct-from <harness:model>",
+      "Distinct pick (repeatable)",
+      (value: string, previous: string[] = []) => [...previous, value],
+    )
+    .option("--distinct-by <kind>", DISTINCT_BY_VALUES.join(", "))
+    .option("--role <role>")
+    .option(
+      "--seats <count>",
+      "Distinct seats; route only",
+      (value: string) => {
+        const count = Number(value);
+        if (!Number.isSafeInteger(count) || count < 1)
+          throw new Error("--seats must be a positive integer");
+        return count;
+      },
+    );
+}
+
+function withSpawnOptions(command: Command): Command {
+  return withRoutingOptions(command)
     .option("--cwd <dir>")
     .option("--hint <text>")
     .option("--confidential")
@@ -2322,8 +2444,10 @@ export function buildProgram(deps: CliDeps = DEFAULT_DEPS): Command {
     .option("--section <section>")
     .option("--reset")
     .action((options) => deps.runInit(options));
-  program
-    .command("route <prompt>")
+  withRoutingOptions(program.command("route <prompt>"))
+    .option("--effort <effort>")
+    .option("--isolation <isolation>")
+    .option("--base <ref>")
     .option("--launch")
     .option("--label <text>")
     .option("--phase <text>")

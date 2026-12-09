@@ -60,17 +60,26 @@ const config: Config = {
     pi: { enabled: true },
   },
   models: [
-    { id: "claude:opus", harness: "claude", model: "opus", efforts: ["high"] },
+    {
+      id: "claude:opus",
+      harness: "claude",
+      model: "opus",
+      tier: 4,
+      efforts: ["high"],
+    },
     {
       id: "codex:terra",
       harness: "codex",
       model: "terra",
+      tier: 2,
       efforts: ["low", "high"],
     },
     {
       id: "pi:openrouter/model",
       harness: "pi",
       model: "openrouter/model",
+      vendor: "example",
+      family: "example",
       efforts: ["medium"],
     },
   ],
@@ -1775,4 +1784,489 @@ test("a pool's cutoff of null turns its limit off without touching the other poo
   expect(result.excluded.every(({ id }) => id.startsWith("claude:"))).toBe(
     true,
   );
+});
+
+test("hard constraints survive malformed Jev, full quotas, limit relaxation and pins", async () => {
+  const options = {
+    excludeVendor: ["anthropic"],
+    distinctFrom: ["pi:openrouter/model"],
+  };
+  const full = deps({
+    client: { systemOne: async () => ({}) },
+    getQuota: async () => ({
+      quota: { claude: pool(100), codex: pool(100) },
+      ageMs: 0,
+    }),
+  });
+  const result = record(await route("task", options, full));
+  expect(result.pick).toBe("codex:terra@high");
+  expect(result.limitsRelaxed).toBe(true);
+  expect(result.shadow).toBeNull();
+  expect(result.constraints).toMatchObject({
+    ...options,
+    distinctBy: "family",
+    sources: { excludeVendor: "flag" },
+  });
+  await expect(
+    pinnedRoute(config.models[0], "high", options, full),
+  ).rejects.toThrow("pin violates constraints");
+  await expect(
+    route("task", { excludeVendor: ["anthropic", "openai", "example"] }, full),
+  ).rejects.toThrow("No candidates survive");
+  await expect(
+    route(
+      "task",
+      { excludeVendor: ["anthropic"], harnessOnly: "claude" },
+      full,
+    ),
+  ).rejects.toThrow("No route candidates");
+});
+
+test("seats jointly skip an over-pace pool while reserve exists and report distinct shortfall", async () => {
+  const { routeSeats } = await import("../src/route.ts");
+  const panel = await routeSeats(
+    "task",
+    { seats: 5, distinctBy: "vendor" },
+    deps({
+      getQuota: async () => ({
+        quota: { claude: pool(80, -40), codex: pool(10, 50) },
+        ageMs: 0,
+      }),
+    }),
+  );
+  expect(panel.picks[0]).toMatchObject({ pick: "codex:terra@high" });
+  expect(panel.returned).toBe(3);
+  expect(panel.warnings[0]).toContain("requested 5, returned 3");
+  expect(
+    new Set(
+      panel.picks.map((pick) =>
+        "pick" in pick ? pick.pick.split("@")[0] : "",
+      ),
+    ).size,
+  ).toBe(3);
+  await expect(routeSeats("task", { seats: 0 }, deps())).rejects.toThrow(
+    "positive integer",
+  );
+  await expect(
+    routeSeats("task", { seats: 2, dryRun: true }, deps()),
+  ).rejects.toThrow("dry-run");
+  await expect(
+    routeSeats(
+      "task",
+      { seats: 2, excludeVendor: ["anthropic", "openai", "example"] },
+      deps(),
+    ),
+  ).rejects.toThrow("No candidates survive");
+});
+
+test("quota exhaustion cannot restore another member of an excluded family", async () => {
+  const anotherTerra = {
+    ...config.models[1],
+    id: "codex:terra-2",
+    model: "terra-2",
+  };
+  const configured = {
+    ...config,
+    models: [...config.models, anotherTerra],
+    harnesses: { ...config.harnesses, pi: { enabled: false } },
+  };
+  const result = record(
+    await route(
+      "task",
+      { distinctFrom: ["codex:terra"] },
+      deps({
+        config: configured,
+        doctor: async () => ({
+          ...detection,
+          candidates: [...detection.candidates, "codex:terra-2@high"],
+        }),
+        client: { systemOne: async () => ({}) },
+        getQuota: async () => ({
+          quota: { claude: pool(100), codex: pool(1) },
+          ageMs: 0,
+        }),
+      }),
+    ),
+  );
+  expect(result.pick).toBe("claude:opus@high");
+  expect(result.candidates).toEqual(["claude:opus"]);
+  expect(result.limitsRelaxed).toBe(true);
+});
+
+test("panel records exclude only their peers and retry state does not share arrays", async () => {
+  const { routeSeats, routingConstraints } = await import("../src/route.ts");
+  const caller = ["pi:openrouter/model"];
+  const panel = await routeSeats(
+    "task",
+    { seats: 3, distinctFrom: caller },
+    deps(),
+  );
+  const picks = panel.picks.map((pick) => record(pick));
+  expect(picks).toHaveLength(2);
+  for (const pick of picks) {
+    const own = pick.pick.split("@")[0];
+    expect(pick.constraints?.distinctFrom).toEqual([
+      ...caller,
+      ...picks
+        .filter((other) => other !== pick)
+        .map((other) => other.pick.split("@")[0]),
+    ]);
+    expect(pick.constraints?.distinctFrom).not.toContain(own);
+  }
+  const snapshot = routingConstraints({
+    distinctFrom: caller,
+    excludeVendor: caller,
+  });
+  caller.push("changed");
+  expect(snapshot.distinctFrom).not.toContain("changed");
+  expect(snapshot.excludeVendor).not.toContain("changed");
+});
+
+test("effort filtering and floor raising happen before Jev and report exclusions", async () => {
+  const configured = {
+    ...config,
+    models: config.models.map((model) =>
+      model.harness === "codex"
+        ? { ...model, efforts: ["low", "high", "xhigh", "ultra"] }
+        : model,
+    ),
+  };
+  const floor = record(
+    await route(
+      "task",
+      { role: "feature" },
+      deps({ config: configured }, "codex:terra"),
+    ),
+  );
+  expect(floor.pick).toBe("codex:terra@xhigh");
+  expect(floor.kind).toBe("routed");
+  expect(floor.excluded).toContainEqual({
+    id: "claude:opus",
+    reason: "role feature effort floor xhigh, ceiling xhigh",
+    kind: "scope",
+  });
+  const explicit = record(await route("task", { effort: "low" }, deps()));
+  expect(explicit.pick).toBe("codex:terra@low");
+  expect(
+    explicit.excluded.some(
+      ({ id, reason }) =>
+        id === "claude:opus" && reason.includes("explicit effort low"),
+    ),
+  ).toBe(true);
+  const { routeSeats } = await import("../src/route.ts");
+  const short = await routeSeats("task", { seats: 3, effort: "low" }, deps());
+  expect(short.returned).toBe(1);
+  expect(short.warnings[0]).toContain("shortfall");
+  await expect(route("task", { role: "feature" }, deps())).rejects.toThrow(
+    "effort floor xhigh",
+  );
+});
+
+test("seat balance exclusions are panel-only and disabled quota is not fetched", async () => {
+  const { routeSeats } = await import("../src/route.ts");
+  const balance = deps({
+    getQuota: async () => ({
+      quota: { claude: pool(80, -40), codex: pool(10, 50) },
+      ageMs: 0,
+    }),
+  });
+  const single = record(await route("task", { role: "arena-runner" }, balance));
+  expect(
+    single.excluded.some(({ reason }) => reason.includes("seat balance")),
+  ).toBe(false);
+  const panel = await routeSeats("task", { seats: 2 }, balance);
+  expect(
+    record(panel.picks[0]).excluded.some(({ reason }) =>
+      reason.includes("seat balance"),
+    ),
+  ).toBe(true);
+  await routeSeats(
+    "task",
+    { seats: 2 },
+    deps({
+      config: { ...config, quota: { ...config.quota, enabled: false } },
+      getQuota: async () => {
+        throw new Error("must not fetch");
+      },
+    }),
+  );
+});
+
+test("judgment and fixed-default shadows cannot restore excluded identities", async () => {
+  const configured = {
+    ...config,
+    rules: { ...config.rules, policy: "judgments" as const },
+    models: config.models.map((model) => ({ ...model, tier: 4, taste: true })),
+  };
+  const reply = jevReply("claude:opus", {
+    "claude:opus": 0.9,
+    "codex:terra": 0.1,
+  });
+  const result = record(
+    await route(
+      "task",
+      { excludeVendor: ["anthropic"] },
+      deps({
+        config: configured,
+        client: {
+          systemOne: async () => ({
+            ...reply,
+            answers: {
+              ...reply.answers,
+              difficulty: { choice: "hard", probabilities: { hard: 1 } },
+              needsTaste: { noul: 1 },
+            },
+          }),
+        },
+      }),
+    ),
+  );
+  expect(result.pick).toStartWith("codex:terra");
+  expect(result).toMatchObject({
+    kind: "routed",
+    policy: "judgments",
+    shadow: { judgments: "codex:terra@high" },
+  });
+  const excludedDefault = record(
+    await route("task", { excludeVendor: ["openai"] }, deps()),
+  );
+  expect(excludedDefault.shadow?.fixedDefault).toBeNull();
+});
+
+function panelDeps(
+  quota = { claude: pool(70, -40), codex: pool(10, 50) },
+): RouteDeps {
+  const models = [
+    {
+      id: "codex:terra",
+      harness: "codex" as const,
+      model: "terra",
+      tier: 2,
+      efforts: ["high"],
+    },
+    {
+      id: "codex:sol",
+      harness: "codex" as const,
+      model: "sol",
+      tier: 3,
+      efforts: ["high"],
+    },
+    {
+      id: "codex:luna",
+      harness: "codex" as const,
+      model: "luna",
+      tier: 1,
+      efforts: ["high"],
+    },
+    {
+      id: "claude:sonnet",
+      harness: "claude" as const,
+      model: "sonnet",
+      tier: 2,
+      efforts: ["high"],
+    },
+    {
+      id: "claude:opus",
+      harness: "claude" as const,
+      model: "opus",
+      tier: 4,
+      efforts: ["high"],
+    },
+    {
+      id: "claude:haiku",
+      harness: "claude" as const,
+      model: "haiku",
+      tier: 1,
+      efforts: ["high"],
+    },
+    {
+      id: "codex:unranked",
+      harness: "codex" as const,
+      model: "unranked",
+      efforts: ["high"],
+    },
+  ];
+  return deps(
+    {
+      config: { ...config, models },
+      doctor: async () => ({
+        ...detection,
+        candidates: models.map(({ id }) => `${id}@high`),
+      }),
+      getQuota: async () => ({ quota, ageMs: 0 }),
+    },
+    "codex:terra",
+  );
+}
+
+test("panel roles spread vendors before pace balance and retain family distinctness", async () => {
+  const { routeSeats } = await import("../src/route.ts");
+  for (const role of ["arena-runner", "interrogate-reviewer"] as const) {
+    const panel = await routeSeats("task", { role }, panelDeps());
+    expect(panel.returned).toBe(3);
+    expect(record(panel.picks[0]).pick).toBe("codex:terra@high");
+    expect(record(panel.picks[1]).pick).toStartWith("claude:");
+    expect(record(panel.picks[1]).warnings.join(" ")).toContain(
+      "over pace balance",
+    );
+    expect(record(panel.picks[0]).constraints).toMatchObject({
+      vendorSpread: true,
+      minimumTier: 2,
+      sources: { vendorSpread: "role", minimumTier: "role" },
+    });
+    expect(
+      new Set(panel.picks.map((pick) => record(pick).pick.split("@")[0])).size,
+    ).toBe(3);
+  }
+  const overridden = await routeSeats(
+    "task",
+    { role: "arena-runner", distinctBy: "family", seats: 2 },
+    panelDeps(),
+  );
+  expect(overridden.picks.map((pick) => record(pick).pick)).toEqual([
+    "codex:terra@high",
+    "codex:sol@high",
+  ]);
+  expect(record(overridden.picks[0]).constraints).toMatchObject({
+    vendorSpread: false,
+    sources: { vendorSpread: "flag", distinctBy: "flag" },
+  });
+});
+
+test("spread falls back to used vendors without relaxing exhausted pools or model windows", async () => {
+  const { routeSeats } = await import("../src/route.ts");
+  for (const reason of [
+    "exhausted",
+    "window",
+    "excluded",
+    "distinct",
+    "effort",
+    "tier",
+    "missing-tier",
+  ] as const) {
+    const base = panelDeps({
+      claude: pool(reason === "exhausted" ? 95 : 70, -40),
+      codex: pool(10, 50),
+    });
+    if (reason === "window")
+      base.getQuota = async () => ({
+        quota: {
+          codex: pool(10, 50),
+          claude: pool(70, -40, [
+            {
+              label: "all Claude",
+              resetsAt: "soon",
+              models: ["claude:*"],
+              usedPercent: 95,
+              paceGap: -40,
+            },
+          ]),
+        },
+        ageMs: 0,
+      });
+    if (reason === "effort")
+      base.config = {
+        ...base.config,
+        models: base.config.models.map((model) =>
+          model.harness === "claude" ? { ...model, efforts: ["low"] } : model,
+        ),
+      };
+    const claudeTier = reason === "tier" ? 1 : undefined;
+    if (reason === "tier" || reason === "missing-tier")
+      base.config = {
+        ...base.config,
+        models: base.config.models.map((model) =>
+          model.harness === "claude" ? { ...model, tier: claudeTier } : model,
+        ),
+      };
+    const panel = await routeSeats(
+      "task",
+      {
+        role: "arena-runner",
+        ...(reason === "excluded" ? { excludeVendor: ["anthropic"] } : {}),
+        ...(reason === "distinct"
+          ? { distinctFrom: ["claude:sonnet", "claude:opus", "claude:haiku"] }
+          : {}),
+      },
+      base,
+    );
+    expect(panel.returned).toBe(2);
+    expect(
+      panel.picks.every((pick) => record(pick).pick.startsWith("codex:")),
+    ).toBe(true);
+    expect(panel.warnings.join(" ")).toContain(
+      "could not cover more than one vendor",
+    );
+  }
+});
+
+test("review role tier floors record missing and weak tiers while pins override the floor", async () => {
+  const base = panelDeps();
+  for (const role of [
+    "arena-runner",
+    "interrogate-reviewer",
+    "cross-judge",
+    "second-opinion",
+  ] as const) {
+    const result = record(
+      await route("task", { role, excludeVendor: [] }, base),
+    );
+    expect(result.excluded).toContainEqual({
+      id: "codex:luna",
+      reason: "minimum tier 2; model tier 1",
+      kind: "scope",
+    });
+    expect(result.excluded).toContainEqual({
+      id: "codex:unranked",
+      reason: "minimum tier 2; model tier missing",
+      kind: "scope",
+    });
+  }
+  const haiku = base.config.models.find(({ model }) => model === "haiku");
+  if (!haiku) throw new Error("missing fixture");
+  expect(
+    (await pinnedRoute(haiku, "high", { role: "arena-runner" }, base)).pick,
+  ).toBe("claude:haiku@high");
+  await expect(
+    route(
+      "task",
+      { role: "arena-runner" },
+      { ...base, config: { ...base.config, models: [haiku] } },
+    ),
+  ).rejects.toThrow("minimum-tier=2");
+});
+
+test("arena judge excludes all runner families even under quota pressure", async () => {
+  const base = panelDeps({ claude: pool(100, -60), codex: pool(99, -50) });
+  const extra = {
+    id: "codex:astra",
+    harness: "codex" as const,
+    model: "astra",
+    tier: 4,
+    efforts: ["high"],
+  };
+  base.config = {
+    ...base.config,
+    models: [
+      ...base.config.models,
+      extra,
+      { ...extra, id: "codex:terra-2", model: "terra-2" },
+      { ...extra, id: "codex:sol-2", model: "sol-2" },
+    ],
+  };
+  base.doctor = async () => ({
+    ...detection,
+    candidates: base.config.models.map(({ id }) => `${id}@high`),
+  });
+  const distinctFrom = ["codex:terra", "codex:sol", "claude:sonnet"];
+  const judge = record(
+    await route(
+      "task",
+      { role: "cross-judge", excludeVendor: ["anthropic"], distinctFrom },
+      base,
+    ),
+  );
+  expect(judge.pick).toBe("codex:astra@high");
+  expect(judge.limitsRelaxed).toBe(true);
+  expect(judge.candidates).toEqual(["codex:astra"]);
 });

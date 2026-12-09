@@ -6,6 +6,7 @@ import { join } from "node:path";
 import {
   DEFAULT_CONFIG,
   loadConfig,
+  normalizeConfig,
   saveConfig,
   type Config,
 } from "../src/config.ts";
@@ -268,7 +269,7 @@ test("rules handle blank and numeric cutoffs, validation, globs, floor, stopping
   config.rules.stoppingPointRequiredFor = ["claude:sonnet", "pi:off"];
   config.rules.directModel = "deny";
   // prettier-ignore
-  config.models.push({ id: "pi:off", harness: "pi", model: "off", efforts: ["medium"] });
+  config.models.push({ id: "pi:off", harness: "pi", model: "off", vendor: "example", family: "off", efforts: ["medium"] });
   await saveConfig(config);
   // prettier-ignore
   const { deps, assertConsumed } = scripted({
@@ -396,6 +397,6 @@ test("reset starts from defaults and cancel mid-section leaves saved config unch
   cancelled.assertConsumed();
   const reset = scripted({});
   await runInit({ section: "models", reset: true }, reset.deps);
-  expect(await loadConfig()).toEqual(DEFAULT_CONFIG);
+  expect(await loadConfig()).toEqual(normalizeConfig(DEFAULT_CONFIG));
   reset.assertConsumed();
 });

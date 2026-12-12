@@ -93,10 +93,10 @@ tests:
     assert:
       - type: javascript
         value: >-
-          ['codex:gpt-6.1-sol', 'codex:gpt-6-astra', 'claude:claude-opus-5-5', 'claude:claude-fable-5-2', 'codex:gpt-6.1-sol'].includes(output.pick.split('@')[0])
+          ['codex:gpt-6.1-sol', 'codex:gpt-6-astra', 'codex:gpt-6.3-astra', 'claude:claude-opus-5-5', 'claude:claude-fable-5-2', 'codex:gpt-6.1-sol'].includes(output.pick.split('@')[0])
       - type: javascript
         value: >-
-          Object.entries(output.probabilities).sort((a, b) => b[1] - a[1]).slice(0, 2).some(([id]) => ['codex:gpt-6.1-sol', 'codex:gpt-6-astra', 'claude:claude-opus-5-5', 'claude:claude-fable-5-2'].includes(id))
+          Object.entries(output.probabilities).sort((a, b) => b[1] - a[1]).slice(0, 2).some(([id]) => ['codex:gpt-6.1-sol', 'codex:gpt-6-astra', 'codex:gpt-6.3-astra', 'claude:claude-opus-5-5', 'claude:claude-fable-5-2'].includes(id))
   - vars:
       prompt: Give me a second opinion from a different model family on this Codex-written plan
       allowFallback: true

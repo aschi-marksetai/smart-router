@@ -322,3 +322,30 @@ test("validates the complete challenger and enforces incumbent privacy", async (
   );
   expect((await loadConfig()).challenger?.zdr).toBe(false);
 });
+
+test("downshift defaults off, parses probabilities and rejects invalid probabilities", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "smart-router-config-"));
+  temporaryDirectories.push(directory);
+  process.env[CONFIG_DIRECTORY_ENV] = directory;
+  expect((await loadConfig()).rules.experiments?.downshift).toBe(0);
+  for (const downshift of [0, 0.1, 1]) {
+    await writeFile(
+      join(directory, "config.json"),
+      JSON.stringify({ rules: { experiments: { downshift } } }),
+    );
+    expect((await loadConfig()).rules.experiments).toEqual({
+      repoContext: 0.5,
+      outcomeFeedback: 0.5,
+      downshift,
+    });
+  }
+  for (const downshift of [-1, 1.01, "0.1", null]) {
+    await writeFile(
+      join(directory, "config.json"),
+      JSON.stringify({ rules: { experiments: { downshift } } }),
+    );
+    await expect(loadConfig()).rejects.toThrow(
+      "Invalid rules.experiments.downshift",
+    );
+  }
+});

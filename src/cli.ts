@@ -762,6 +762,11 @@ function retryRouteOptions(
   const { original } = retry;
   return {
     router: original.route?.router ?? null,
+    priorRoute: original.route ?? undefined,
+    recoverDownshift:
+      retry.up &&
+      original.route?.downshift?.eligible === true &&
+      original.route.experiments.downshift === "on",
     previousAttempt: previousAttemptFrom(original, retry.note),
     strongerThan: retry.up
       ? {
@@ -1357,6 +1362,9 @@ async function runSpawnTurn(
               cwd: session.cwd,
               dryRun: false,
               router: session.route?.router ?? null,
+              priorRoute: session.route ?? undefined,
+              refusalFallback: true,
+              recoverDownshift: false,
               harnessOnly: otherFamily,
               claudeOnly,
               confinedCodexAvailable,

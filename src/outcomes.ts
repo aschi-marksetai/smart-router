@@ -1,3 +1,4 @@
+import { DOWNSHIFT_FEEDBACK_MINIMUM_SAMPLE } from "./experiments.ts";
 import type { Session, SessionRating } from "./sessions.ts";
 
 export const RERUN_WINDOW_MS = 24 * 60 * 60 * 1_000;
@@ -102,4 +103,99 @@ export function recentModelOutcomes(
       ];
     }),
   );
+}
+
+const DOWNSHIFT_FEEDBACK_MAX_CHARACTERS = 2_000;
+
+export function isSettledSession(session: Session): boolean {
+  return (
+    session.status === "done" ||
+    session.status === "failed" ||
+    session.status === "stopped"
+  );
+}
+
+export function isDownshiftSample(session: Session): boolean {
+  const route = session.route;
+  return (
+    !session.retryOf &&
+    route?.kind === "routed" &&
+    route.downshift?.eligible === true &&
+    !!route.downshift.from &&
+    !!route.downshift.to &&
+    (route.experiments?.downshift === "on" ||
+      route.experiments?.downshift === "off")
+  );
+}
+
+export function pickModel(pick: string | null | undefined): string | undefined {
+  return pick?.split("@", 1)[0];
+}
+
+export function downshiftPair(session: Session): string {
+  const { from, to } = session.route!.downshift!;
+  return `${pickModel(from)} → ${pickModel(to)}`;
+}
+
+export function downshiftTrial(
+  root: Session,
+  byHandle: Map<string, Session>,
+  retries: Map<string, string[]>,
+) {
+  const chain = [root];
+  let final = root;
+  for (const attempt of chain) {
+    if (attempt.createdAt >= final.createdAt) final = attempt;
+    for (const handle of retries.get(attempt.handle) ?? [])
+      chain.push(byHandle.get(handle)!);
+  }
+  return { chain, final, retryUp: chain.some(({ escalated }) => escalated) };
+}
+
+export function recentDownshiftOutcomes(
+  sessions: Session[],
+  now: number,
+): string[] {
+  const recorded = sessions.filter(
+    ({ createdAt }) => Date.parse(createdAt) <= now,
+  );
+  const byHandle = new Map(
+    recorded.map((session) => [session.handle, session]),
+  );
+  const retries = retriesByOriginal(recorded);
+  const pairs = new Map<string, ReturnType<typeof downshiftTrial>[]>();
+  for (const session of recorded) {
+    const age = now - Date.parse(session.createdAt);
+    if (
+      !(age >= 0 && age <= RECENT_OUTCOMES_WINDOW_MS) ||
+      !isDownshiftSample(session) ||
+      session.route?.experiments.downshift !== "on"
+    )
+      continue;
+    const trial = downshiftTrial(session, byHandle, retries);
+    if (!isSettledSession(trial.final)) continue;
+    const pair = downshiftPair(session);
+    pairs.set(pair, [...(pairs.get(pair) ?? []), trial]);
+  }
+  const summaries: string[] = [];
+  let characters = 0;
+  for (const [pair, runs] of [...pairs].sort(([left], [right]) =>
+    left.localeCompare(right),
+  )) {
+    if (runs.length < DOWNSHIFT_FEEDBACK_MINIMUM_SAMPLE) continue;
+    const good = runs.filter(
+      ({ final }) => final.rating?.value === "good",
+    ).length;
+    const bad = runs.filter(
+      ({ final }) => final.rating?.value === "bad",
+    ).length;
+    const failed = runs.filter(({ final }) => final.status === "failed").length;
+    const retryUp = runs.filter((trial) => trial.retryUp).length;
+    const summary = `${pair}: ${good} of ${runs.length} downshifted runs rated good, ${bad} rated bad, ${failed} failed, ${retryUp} needed retry --up`;
+    if (characters + summary.length > DOWNSHIFT_FEEDBACK_MAX_CHARACTERS)
+      continue;
+    summaries.push(summary);
+    characters += summary.length;
+  }
+  return summaries;
 }

@@ -716,3 +716,191 @@ test("router comparison separates arms, cost coverage, mix, outcomes and challen
     "descriptive comparison; no winner inferred",
   );
 });
+
+function downshiftSession(
+  arm: "on" | "off",
+  overrides: Partial<Session> = {},
+): Session {
+  return session({
+    route: routeRecord({
+      experiments: { downshift: arm },
+      downshift: {
+        eligible: true,
+        from: "claude:opus@high",
+        to: "codex:sol@high",
+      },
+      judgments: {
+        difficulty: "hard",
+        difficultyProbabilities: { hard: 1 },
+        needsTaste: 0.1,
+      },
+    }),
+    ...overrides,
+  });
+}
+
+test("downshift statistics compare only eligible first runs, retaining failed runs and unknown costs", () => {
+  const turn = {
+    startedAt: "",
+    endedAt: "",
+    idleSeconds: null,
+    usage: null,
+    kind: "resumed" as const,
+  };
+  const first = downshiftSession("on", {
+    rating: { value: "good", note: null, at: "" },
+    turns: [turn, turn],
+  });
+  const failed = downshiftSession("on", {
+    status: "failed",
+    rating: { value: "bad", note: null, at: "" },
+  });
+  const control = downshiftSession("off");
+  const retry = session({
+    retryOf: first.handle,
+  });
+  const recovery = session({
+    retryOf: retry.handle,
+    escalated: true,
+    status: "failed",
+    rating: { value: "bad", note: null, at: "" },
+    createdAt: new Date(NOW).toISOString(),
+  });
+  const ineligible = downshiftSession("off");
+  ineligible.route!.downshift!.eligible = false;
+  const result = report([
+    first,
+    failed,
+    control,
+    retry,
+    recovery,
+    ineligible,
+    session({ route: null }),
+    session({}),
+  ]);
+  expect(result.downshiftExperiment.arms).toMatchObject({
+    on: {
+      n: 2,
+      settled: 2,
+      ratedGood: 0,
+      ratedBad: 2,
+      failed: 2,
+      retryUp: 1,
+      retryUpPercent: 50,
+      followUpSends: 2,
+      pricedSessions: 0,
+      medianListCostUsd: null,
+      meanListCostUsd: null,
+    },
+    off: {
+      n: 1,
+      settled: 1,
+      ratedGood: 0,
+      ratedBad: 0,
+      failed: 0,
+      retryUp: 0,
+      followUpSends: 0,
+    },
+  });
+  expect(result.downshiftExperiment.difficulty.hard.arms.on.n).toBe(2);
+  expect(
+    result.downshiftExperiment.pairs["claude:opus → codex:sol"]
+      .sufficientSample,
+  ).toBe(false);
+  const text = formatStats(result);
+  expect(text).toContain("Downshift experiment");
+  expect(text).toContain("no winner inferred");
+  expect(text).toContain(
+    "downshifted n=2 (2 settled), control n=1 (1 settled); insufficient",
+  );
+  expect(text).toContain("list cost median unknown, mean unknown");
+  expect(report([session({})]).downshiftExperiment.arms.on.n).toBe(0);
+});
+
+test("downshift pair comparisons require thirty settled sessions in each arm", () => {
+  const runs = Array.from({ length: 59 }, (_, index) =>
+    downshiftSession(index < 30 ? "on" : "off"),
+  );
+  runs.push(downshiftSession("off", { status: "running" }));
+  const pair = "claude:opus → codex:sol";
+  expect(report(runs).downshiftExperiment.pairs[pair].sufficientSample).toBe(
+    false,
+  );
+  const lastControl = downshiftSession("off", { status: "stopped" });
+  lastControl.route!.downshift!.from = "claude:opus@xhigh";
+  lastControl.route!.downshift!.to = "codex:sol@medium";
+  runs.push(lastControl);
+  const result = report(runs);
+  expect(result.downshiftExperiment.pairs[pair].sufficientSample).toBe(true);
+  expect(result.downshiftExperiment.arms.off).toMatchObject({
+    n: 31,
+    settled: 30,
+  });
+  expect(formatStats(result)).toContain(
+    `  ${pair}\n    downshifted: n=30, 30 settled`,
+  );
+  expect(formatStats(result)).not.toContain(
+    "control n=31 (30 settled); insufficient",
+  );
+});
+
+test("downshift costs use measured list prices with true even and odd medians", () => {
+  const usage = (outputTokens: number) => ({
+    inputTokens: 0,
+    outputTokens,
+    cachedInputTokens: null,
+    cacheWriteTokens: null,
+    costUsd: 999,
+  });
+  const runs = [1, 3, 8, 0].map((cost) =>
+    downshiftSession("on", { usage: usage(cost * 1_000_000) }),
+  );
+  runs.push(downshiftSession("on"));
+  const control = downshiftSession("off", { usage: usage(2_000_000) });
+  const retry = session({ retryOf: runs[0].handle, usage: usage(4_000_000) });
+  runs.push(
+    control,
+    retry,
+    session({ retryOf: retry.handle, usage: usage(6_000_000) }),
+    session({ retryOf: runs[2].handle }),
+    session({
+      retryOf: control.handle,
+      createdAt: new Date(NOW + 1).toISOString(),
+      usage: usage(5_000_000),
+    }),
+  );
+  const entries = statsEntries(runs, window, {
+    openai: { models: { sol: { cost: { input: 1, output: 1 } } } },
+  });
+  const result = statsReport({
+    entries,
+    window,
+    quota: null,
+    pinWarnings: [],
+    guardDecisions: [],
+    externalCostUsd: {},
+  });
+  expect(result.downshiftExperiment.arms.on).toMatchObject({
+    n: 5,
+    pricedSessions: 4,
+    medianListCostUsd: 2,
+    meanListCostUsd: 3,
+    pricedTrials: 3,
+    medianListCostToDoneUsd: 3,
+    meanListCostToDoneUsd: 14 / 3,
+  });
+  expect(result.downshiftExperiment.arms.off).toMatchObject({
+    pricedSessions: 1,
+    medianListCostUsd: 2,
+    meanListCostUsd: 2,
+    pricedTrials: 1,
+    medianListCostToDoneUsd: 7,
+    meanListCostToDoneUsd: 7,
+  });
+  expect(formatStats(result)).toContain(
+    "list cost median $2.00, mean $3.00 (n=4/5)",
+  );
+  expect(formatStats(result)).toContain(
+    "list cost to done median $3.00, mean $4.67 (n=3/5)",
+  );
+});

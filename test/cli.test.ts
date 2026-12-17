@@ -4506,3 +4506,182 @@ test("refusal rerouting keeps the original challenger despite a changed allocati
   const stats = await cli(["stats", "--json"]);
   expect(stats.json.routerComparison.arms.challenger.providerRefusals).toBe(1);
 });
+
+function downshiftRouteDeps(configuration: Config): RouteDeps {
+  const dependencies = routeDeps(configuration, { choice: "claude:opus" });
+  return {
+    ...dependencies,
+    loadPricing: async () => ({
+      anthropic: { models: { opus: { cost: { input: 1, output: 15 } } } },
+      openai: { models: { terra: { cost: { input: 1, output: 5 } } } },
+    }),
+    client: {
+      systemOne: async (request) => {
+        const reply = (await dependencies.client.systemOne(request)) as {
+          answers: Record<string, unknown>;
+        };
+        return {
+          ...reply,
+          answers: {
+            ...reply.answers,
+            difficulty: { choice: "hard", probabilities: { hard: 1 } },
+            needsTaste: { noul: 0.1 },
+          },
+        };
+      },
+    },
+  };
+}
+
+test("downshift spawn, reason, saved arm, retry --up control, T3 launch and send keep experiment attribution", async () => {
+  config.rules.experiments = { downshift: 1 };
+  await saveConfig(config);
+  runnerOutput = CODEX_OUTPUT;
+  const original = await cli(["spawn", "fix parser; stop when tests pass"], {
+    routeDeps: downshiftRouteDeps,
+  });
+  expect(original.exitCode).toBe(0);
+  expect(original.json.route).toMatchObject({
+    pick: "codex:terra@high",
+    experiments: { downshift: "on" },
+    downshift: {
+      eligible: true,
+      from: "claude:opus@high",
+      to: "codex:terra@high",
+    },
+  });
+  expect(original.stderr).toContain(
+    "downshift experiment: codex:terra@high instead of claude:opus@high",
+  );
+  const stored = await loadSession(original.json.handle);
+  stored.route!.constraints = {
+    ...stored.route!.constraints,
+    distinctBy: "vendor",
+  };
+  await saveSession(stored);
+  const sent = await cli(["send", stored.handle, "verify the result"]);
+  expect(sent.exitCode).toBe(0);
+  expect((await loadSession(stored.handle)).route?.downshift).toEqual(
+    original.json.route.downshift,
+  );
+  config.rules.experiments.downshift = 0;
+  await saveConfig(config);
+  runnerOutput = CLAUDE_OUTPUT;
+  for (const flags of [["--up"], ["--up", "--launch"], []]) {
+    const result = await cli(["retry", stored.handle, ...flags], {
+      routeDeps: downshiftRouteDeps,
+    });
+    expect(result.exitCode).toBe(0);
+    const routed = result.json.route ?? result.json;
+    expect(routed.pick).toBe("claude:opus@high");
+    expect(routed.experiments.downshift).toBe("on");
+    expect(routed.downshift).toMatchObject({
+      eligible: false,
+      skippedReason: "retry",
+    });
+    expect(routed.constraints.distinctBy).toBe("vendor");
+    if (flags.includes("--up"))
+      expect(routed.reason).toContain("downshift recovery: claude:opus@high");
+    const handle = result.json.launch?.handle ?? result.json.handle;
+    const retried = await loadSession(handle);
+    expect(retried.retryOf).toBe(stored.handle);
+    expect(retried.route?.experiments.downshift).toBe("on");
+  }
+  const conflict = await cli([
+    "retry",
+    stored.handle,
+    "--up",
+    "--model",
+    "claude:opus",
+  ]);
+  expect(conflict.exitCode).toBe(1);
+  expect(conflict.json.error).toContain("drop the --model pin");
+  const json = await cli(["stats", "--json"]);
+  expect(json.exitCode).toBe(0);
+  expect(json.json.downshiftExperiment.arms.on).toMatchObject({
+    n: 1,
+    settled: 1,
+    retryUp: 1,
+    followUpSends: 1,
+  });
+  const text = await cli(["stats"]);
+  expect(text.stdout).toContain("Downshift experiment");
+});
+
+test("downshift eligible controls retain their arm on ordinary and escalation retries", async () => {
+  config.rules.experiments = { downshift: 0 };
+  await saveConfig(config);
+  runnerOutput = CLAUDE_OUTPUT;
+  const original = await cli(["spawn", "fix parser; stop when tests pass"], {
+    routeDeps: downshiftRouteDeps,
+  });
+  expect(original.json.route.experiments.downshift).toBe("off");
+  config.rules.experiments.downshift = 1;
+  await saveConfig(config);
+  const result = await cli(["retry", original.json.handle], {
+    routeDeps: downshiftRouteDeps,
+  });
+  expect(result.exitCode).toBe(0);
+  expect(result.json.route.experiments.downshift).toBe("off");
+  expect(result.json.route.downshift?.eligible).toBe(false);
+  const pinned = await cli([
+    "retry",
+    original.json.handle,
+    "--model",
+    "claude:opus",
+  ]);
+  expect(pinned.exitCode).toBe(0);
+  expect(pinned.json.route.experiments.downshift).toBe("off");
+});
+
+test("provider refusal after downshift recovery keeps normal escalation fallback and never downshifts again", async () => {
+  config.rules.experiments = { downshift: 1 };
+  config.models.push({
+    id: "codex:sol",
+    harness: "codex",
+    model: "sol",
+    tier: 3,
+    efforts: ["high"],
+  });
+  await saveConfig(config);
+  const routing = (configuration: Config): RouteDeps => {
+    const dependencies = downshiftRouteDeps(configuration);
+    return {
+      ...dependencies,
+      doctor: async () => ({
+        ...detection,
+        candidates: [...detection.candidates, "codex:sol@high"],
+      }),
+      client: {
+        systemOne: async (request) =>
+          request.state.candidates.some(({ id }) => id === "claude:opus")
+            ? dependencies.client.systemOne(request)
+            : routeDeps(configuration, {
+                choice: "codex:sol",
+              }).client.systemOne(request),
+      },
+    };
+  };
+  runnerOutput = CODEX_OUTPUT;
+  const original = await cli(["spawn", "fix parser; stop when tests pass"], {
+    routeDeps: routing,
+  });
+  expect(original.json.route.pick).toBe("codex:terra@high");
+  const recovery = await cli(["retry", original.json.handle, "--up"], {
+    routeDeps: routing,
+    runForeground: async (_argv, _cwd, _env, session) =>
+      session?.harness === "claude" ? CLAUDE_REFUSAL : CODEX_OUTPUT,
+  });
+  expect(recovery.exitCode).toBe(0);
+  expect(recovery.json.route).toMatchObject({
+    kind: "refusal_fallback",
+    pick: "codex:sol@high",
+    experiments: { downshift: "on" },
+    downshift: {
+      eligible: false,
+      skippedReason: "refusal fallback",
+      from: "claude:opus@high",
+      to: "codex:terra@high",
+    },
+  });
+});

@@ -42,6 +42,8 @@ import {
   type RoutePolicy,
 } from "./config.ts";
 import {
+  DOWNSHIFT_JUDGMENT_THRESHOLD,
+  type Downshift,
   cryptoRandom,
   drawExperiments,
   repoContext,
@@ -54,7 +56,12 @@ import {
   judgmentPick,
   type Judgments,
 } from "./judgments.ts";
-import { recentModelOutcomes, type ModelOutcomes } from "./outcomes.ts";
+import {
+  recentDownshiftOutcomes,
+  recentModelOutcomes,
+  type ModelOutcomes,
+} from "./outcomes.ts";
+import { loadPricing, outputTokenPrice } from "./pricing.ts";
 import { listSessions } from "./sessions.ts";
 import { doctor, type DoctorResult } from "./doctor.ts";
 import { isMissingFile, record } from "./files.ts";
@@ -115,6 +122,9 @@ const ZDR_UNAVAILABLE_NOTICE =
 const PREVIOUS_RESULT_TAIL_LENGTH = 2_000;
 
 export type RouteOptions = RoutingConstraints & {
+  priorRoute?: RouteRecord;
+  refusalFallback?: boolean;
+  recoverDownshift?: boolean;
   seatSelection?: boolean;
   usedSeatVendors?: string[];
   cwd?: string;
@@ -160,6 +170,7 @@ export type RouteState = {
   // Present only when the matching experiment arm is on.
   repo?: RepoContext | null;
   recentOutcomes?: Record<string, ModelOutcomes>;
+  recentDownshifts?: string[];
 };
 export type RouteDryRun = RouteState & {
   constraints: RoutingConstraints;
@@ -217,6 +228,7 @@ export type RouteInputs = {
   quotaAgeMs: number | null;
 };
 export type RouteRecord = {
+  downshift?: Downshift;
   constraints?: RoutingConstraints;
   router?: RouterAssignment;
   version: typeof ROUTE_RECORD_VERSION;
@@ -257,6 +269,8 @@ export type RouteShadow = {
   judgments: string | null;
 };
 export type RouteDeps = {
+  loadPricing?: typeof loadPricing;
+  recentDownshifts?: () => Promise<string[]>;
   config: Config;
   client: JevClient;
   doctor: (config: Config) => Promise<DoctorResult>;
@@ -571,6 +585,9 @@ export function defaultRouteDeps(
     random: cryptoRandom,
     repoContext,
     savePreferences: savePreferencesSnapshot,
+    loadPricing,
+    recentDownshifts: async () =>
+      recentDownshiftOutcomes(await listSessions(), Date.now()),
     recentOutcomes: async (modelIds) =>
       recentModelOutcomes(await listSessions(), modelIds, Date.now()),
     preferences: async () => {
@@ -1024,6 +1041,7 @@ export async function route(
     throw new NoCandidatesError(
       `No candidates survive constraints: ${constraintDescription(options)}`,
     );
+  const effortExcluded: RouteCandidate[] = [];
   const scoped = constrained.filter((candidate) => {
     const tier = config.models.find(({ id }) => id === candidate.id)?.tier;
     if (
@@ -1037,7 +1055,14 @@ export async function route(
       });
       return false;
     }
+    const scopeReason = scopeExclusionReason(candidate, options);
+    const confidentialReason = confidentialExclusionReason(
+      candidate,
+      confidentiality,
+      config,
+    );
     if (!supportsRoleEffort(options, candidate.efforts)) {
+      if (!scopeReason && !confidentialReason) effortExcluded.push(candidate);
       excluded.push({
         id: candidate.id,
         reason: effortConstraintReason(options),
@@ -1045,12 +1070,6 @@ export async function route(
       });
       return false;
     }
-    const scopeReason = scopeExclusionReason(candidate, options);
-    const confidentialReason = confidentialExclusionReason(
-      candidate,
-      confidentiality,
-      config,
-    );
     if (scopeReason)
       excluded.push({ id: candidate.id, reason: scopeReason, kind: "scope" });
     else if (confidentialReason)
@@ -1061,7 +1080,7 @@ export async function route(
       });
     return !scopeReason && !confidentialReason;
   });
-  const previous = options.strongerThan;
+  const previous = options.recoverDownshift ? undefined : options.strongerThan;
   const escalated = previous
     ? strongerCandidates(scoped, previous, config)
     : scoped;
@@ -1125,10 +1144,11 @@ export async function route(
   const limits = applyQuotaLimits(seatEligible, quota, config.rules);
   excluded.push(...limits.excluded);
   const candidates = limits.eligible;
-  const experiments = drawExperiments(
-    config.rules.experiments ?? {},
-    deps.random,
-  );
+  const { downshift: _downshift, ...requestExperiments } =
+    config.rules.experiments ?? {};
+  const experiments = drawExperiments(requestExperiments, deps.random);
+  if (options.priorRoute?.experiments?.downshift)
+    experiments.downshift = options.priorRoute.experiments.downshift;
   const state: RouteState = {
     preferences,
     task: prompt.slice(0, MAX_TASK_LENGTH),
@@ -1144,6 +1164,9 @@ export async function route(
       : {}),
     ...(experiments.outcomeFeedback === "on"
       ? {
+          ...(deps.recentDownshifts
+            ? { recentDownshifts: await deps.recentDownshifts() }
+            : {}),
           recentOutcomes: await deps.recentOutcomes(
             candidates.map(({ id }) => id),
           ),
@@ -1216,6 +1239,44 @@ export async function route(
     quotaLatencyMs: quotaRead.quotaLatencyMs,
     quotaAgeMs: quotaRead.quotaAgeMs,
   };
+  const recoveryPick = options.recoverDownshift
+    ? options.priorRoute?.downshift?.from
+    : null;
+  const [recoveryId, recoveryEffort] = recoveryPick?.split("@") ?? [];
+  const recoveryCandidate = candidates.find(({ id }) => id === recoveryId);
+  if (
+    recoveryPick &&
+    (!recoveryCandidate ||
+      !recoveryCandidate.efforts.includes(recoveryEffort) ||
+      quotaLimitReason(recoveryCandidate, quota, config.rules))
+  )
+    throw new NoCandidatesError(
+      `Downshift control ${recoveryPick} is unavailable under the current constraints and quota limits`,
+    );
+  if (recoveryPick && options.effort && options.effort !== recoveryEffort)
+    throw new Error(
+      `Downshift recovery requires the original effort ${recoveryEffort}`,
+    );
+  if (recoveryPick && options.priorRoute)
+    return {
+      ...options.priorRoute,
+      ...base,
+      pick: recoveryPick,
+      downshift: skippedDownshift(options, recoveryPick, "retry"),
+      reason: joinReason([
+        `downshift recovery: ${recoveryPick}`,
+        paceSummary(quota),
+        ...resetWarnings(quota),
+        ...notices,
+      ]),
+      inputs: {
+        ...inputs,
+        ...pickMixInputs(config, recoveryPick),
+        jevModel: null,
+        jevServedModel: null,
+        routingLatencyMs: null,
+      },
+    };
   const jevStartedAt = performance.now();
   const routingLatency = () => Math.round(performance.now() - jevStartedAt);
   try {
@@ -1312,7 +1373,7 @@ export async function route(
     const lowConfidence =
       confidenceFloor !== undefined &&
       answers.model.confidence < confidenceFloor;
-    return {
+    const result: RouteRecord = {
       ...base,
       kind: "routed",
       pick: pickWithEffort(picked),
@@ -1369,6 +1430,14 @@ export async function route(
         judgments: shadowPick(judgmentsCandidate),
       },
     };
+    return await applyDownshift(
+      result,
+      options,
+      candidates,
+      effortExcluded,
+      quota,
+      deps,
+    );
   } catch (error) {
     if (error instanceof EffortEscalationError) throw error;
     const fallback = fallbackCandidate(
@@ -1383,6 +1452,7 @@ export async function route(
     return {
       ...base,
       kind: "fallback",
+      downshift: skippedDownshift(options, fallbackPick, "fallback"),
       pick: fallbackPick,
       confidence: null,
       probabilities: {},
@@ -1416,6 +1486,111 @@ export async function route(
       shadow: null,
     };
   }
+}
+
+function skippedDownshift(
+  options: RouteOptions,
+  pick: string,
+  reason: string,
+): Downshift {
+  return {
+    from: options.priorRoute?.downshift?.from ?? pick,
+    to: options.priorRoute?.downshift?.to ?? null,
+    eligible: false,
+    skippedReason: reason,
+  };
+}
+
+async function applyDownshift(
+  result: RouteRecord,
+  options: RouteOptions,
+  candidates: RouteCandidate[],
+  effortExcluded: RouteCandidate[],
+  quota: QuotaSnapshot | null,
+  deps: RouteDeps,
+): Promise<RouteRecord> {
+  const config = deps.config;
+  let skippedReason: string | undefined;
+  if (options.refusalFallback) skippedReason = "refusal fallback";
+  else if (options.previousAttempt || options.priorRoute)
+    skippedReason = "retry";
+  else if (options.seatSelection || options.seats !== undefined)
+    skippedReason = "panel";
+  else if (options.minimumTier !== undefined)
+    skippedReason = "role minimum tier";
+  else if (!result.judgments) skippedReason = "missing judgments";
+  else if (result.judgments.needsTaste >= DOWNSHIFT_JUDGMENT_THRESHOLD)
+    skippedReason = "needs taste";
+  else if (
+    result.needsBrowser === null ||
+    result.needsBrowser >= DOWNSHIFT_JUDGMENT_THRESHOLD
+  )
+    skippedReason = "needs browser";
+  if (skippedReason)
+    return {
+      ...result,
+      downshift: skippedDownshift(options, result.pick, skippedReason),
+    };
+  const pricing = await (deps.loadPricing ?? loadPricing)();
+  const [pickedId, effort] = result.pick.split("@");
+  const picked =
+    candidates.find(({ id }) => id === pickedId) ??
+    config.models.find(({ id }) => id === pickedId);
+  const price = picked ? outputTokenPrice(picked, pricing) : null;
+  const isCheaper = (candidate: RouteCandidate) => {
+    const targetPrice = outputTokenPrice(candidate, pricing);
+    return (
+      price !== null &&
+      targetPrice !== null &&
+      targetPrice < price &&
+      !quotaLimitReason(candidate, quota, config.rules)
+    );
+  };
+  const target = candidates
+    .filter(isCheaper)
+    .reduce<RouteCandidate | undefined>(
+      (best, candidate) =>
+        !best ||
+        (result.probabilities[candidate.id] ?? 0) >
+          (result.probabilities[best.id] ?? 0)
+          ? candidate
+          : best,
+      undefined,
+    );
+  if (!target)
+    return {
+      ...result,
+      downshift: skippedDownshift(
+        options,
+        result.pick,
+        effortExcluded.some(isCheaper)
+          ? "no cheaper candidate at the required effort"
+          : "no cheaper candidate",
+      ),
+    };
+  const allowedEfforts = target.efforts.filter((supported) =>
+    supportsRoleEffort(options, [supported]),
+  );
+  const to = `${target.id}@${clampEffort(allowedEfforts, effort)}`;
+  const arm =
+    deps.random() < (config.rules.experiments?.downshift ?? 0) ? "on" : "off";
+  return {
+    ...result,
+    pick: arm === "on" ? to : result.pick,
+    inputs: {
+      ...result.inputs,
+      ...pickMixInputs(config, arm === "on" ? to : result.pick),
+    },
+    experiments: { ...result.experiments, downshift: arm },
+    downshift: { eligible: true, from: result.pick, to },
+    reason:
+      arm === "on"
+        ? joinReason([
+            result.reason,
+            `downshift experiment: ${to} instead of ${result.pick}`,
+          ])
+        : result.reason,
+  };
 }
 
 // A concrete --model pin skips Jev, but still has to pass the confidential filters,
@@ -1462,6 +1637,11 @@ export async function pinnedRoute(
     version: ROUTE_RECORD_VERSION,
     constraints: routingConstraints(options),
     kind: "pinned",
+    downshift: skippedDownshift(
+      options,
+      `${model.id}@${effort}`,
+      "pinned by caller",
+    ),
     pick: `${model.id}@${effort}`,
     confidence: null,
     probabilities: {},
@@ -1486,7 +1666,9 @@ export async function pinnedRoute(
     policyRelaxed: false,
     judgments: null,
     shadow: null,
-    experiments: {},
+    experiments: options.priorRoute?.experiments?.downshift
+      ? { downshift: options.priorRoute.experiments.downshift }
+      : {},
     inputs: {
       hint: options.hint ?? null,
       quota,

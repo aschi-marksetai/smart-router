@@ -59,6 +59,16 @@ function modelRates(
   );
 }
 
+export function outputTokenPrice(
+  model: Pick<PricedSession, "harness" | "model">,
+  catalog: PricingCatalog | null,
+): number | null {
+  const price = catalog ? modelRates(model, catalog)?.output : undefined;
+  return typeof price === "number" && Number.isFinite(price) && price >= 0
+    ? price / TOKENS_PER_PRICE_UNIT
+    : null;
+}
+
 // List price of a session's tokens in USD; null when the model has no price or no usage was reported.
 // A session stores token totals, not each request's context size, so which requests crossed a
 // long-context tier is unknown. "base" prices every token at the normal rate (a lower bound) and

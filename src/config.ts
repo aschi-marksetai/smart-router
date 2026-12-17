@@ -26,7 +26,11 @@ export const DEFAULT_PACE_TILT = 1;
 export const ROUTE_POLICY_JEV = "jev";
 export const ROUTE_POLICY_JUDGMENTS = "judgments";
 // Probability of each experiment's "on" arm; 0 or 1 pins it.
-export const DEFAULT_EXPERIMENTS = { repoContext: 0.5, outcomeFeedback: 0.5 };
+export const DEFAULT_EXPERIMENTS = {
+  repoContext: 0.5,
+  outcomeFeedback: 0.5,
+  downshift: 0,
+};
 export const NATIVE_SUBAGENT_GUARD_BLOCK = "block";
 export const DEFAULT_NATIVE_SUBAGENT_ALLOW_TYPES = [
   "claude-code-guide",
@@ -296,6 +300,14 @@ export async function loadConfig(): Promise<NormalizedConfig> {
     )
       delete jev.apiKeyEnv;
     validateChallenger(saved.challenger, jev);
+    const downshift = saved.rules?.experiments?.downshift;
+    if (
+      downshift !== undefined &&
+      (typeof downshift !== "number" || !(downshift >= 0 && downshift <= 1))
+    )
+      throw new Error(
+        "Invalid rules.experiments.downshift: require a number in [0, 1]",
+      );
     return {
       ...DEFAULT_CONFIG,
       ...saved,

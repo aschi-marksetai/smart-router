@@ -10,6 +10,16 @@ const REPO_CONTEXT_MAX_OUTPUT_BYTES = 16 * 1024 * 1024;
 const TOP_EXTENSION_COUNT = 5;
 const TEST_PATH_PATTERN = /(^|\/)(tests?|__tests__|specs?)\/|\.(test|spec)\./;
 
+export const DOWNSHIFT_JUDGMENT_THRESHOLD = 0.5;
+export const DOWNSHIFT_MINIMUM_SAMPLE = 30;
+export const DOWNSHIFT_FEEDBACK_MINIMUM_SAMPLE = 10;
+export type Downshift = {
+  eligible: boolean;
+  from: string | null;
+  to: string | null;
+  skippedReason?: string;
+};
+
 export type ExperimentArm = "on" | "off";
 export type ExperimentArms = Partial<Record<ExperimentName, ExperimentArm>>;
 export type RepoContext = {

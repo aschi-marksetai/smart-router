@@ -1,3 +1,4 @@
+import { DOWNSHIFT_MINIMUM_SAMPLE } from "./experiments.ts";
 import {
   DEFAULT_EXPERIMENTS,
   ROUTE_POLICY_JUDGMENTS,
@@ -5,6 +6,11 @@ import {
   type HarnessName,
 } from "./config.ts";
 import {
+  downshiftPair,
+  downshiftTrial,
+  isDownshiftSample,
+  isSettledSession,
+  pickModel,
   retriesByOriginal,
   sessionOutcome,
   type SessionOutcome,
@@ -60,6 +66,11 @@ export type StatsEntry = {
   label: string | null;
   phase: string | null;
   retriedBy: string[];
+  downshiftTrial?: {
+    final: Session;
+    retryUp: boolean;
+    listCostToDoneUsd: number | null;
+  };
 };
 type OutcomeRates = {
   sessions: number;
@@ -83,6 +94,7 @@ type Feature = {
   fired: (entry: StatsEntry) => boolean;
 };
 export type StatsReport = {
+  downshiftExperiment: ReturnType<typeof downshiftExperiment>;
   routerComparison: ReturnType<typeof routerComparison>;
   window: StatsWindow;
   sessions: number;
@@ -203,10 +215,6 @@ const FEATURES: Feature[] = [
       route?.experiments?.[experiment as ExperimentName] === "on",
   })),
 ];
-
-function pickModel(pick: string | null | undefined): string | undefined {
-  return pick?.split("@", 1)[0];
-}
 
 export function statsWindow(
   options: StatsWindowOptions,
@@ -388,17 +396,37 @@ export function statsEntries(
   };
   return sessions
     .filter(({ createdAt }) => isInWindow(window, createdAt))
-    .map((session) => ({
-      session,
-      modelId: `${session.harness}:${session.model}`,
-      route: isRouteRecord(session.route) ? session.route : null,
-      // Outcomes look at every session, so a retry or rerun just past the window still counts.
-      outcome: sessionOutcome(session, sessions),
-      ...sessionCost(session, pricing),
-      retriedBy: retries.get(session.handle) ?? [],
-      label: session.label ?? firstAttempt(session).label ?? null,
-      phase: session.phase ?? firstAttempt(session).phase ?? null,
-    }));
+    .map((session) => {
+      const entry: StatsEntry = {
+        session,
+        modelId: `${session.harness}:${session.model}`,
+        route: isRouteRecord(session.route) ? session.route : null,
+        // Outcomes look at every session, so a retry or rerun just past the window still counts.
+        outcome: sessionOutcome(session, sessions),
+        ...sessionCost(session, pricing),
+        retriedBy: retries.get(session.handle) ?? [],
+        label: session.label ?? firstAttempt(session).label ?? null,
+        phase: session.phase ?? firstAttempt(session).phase ?? null,
+      };
+      if (entry.route && isDownshiftSample(session)) {
+        const { chain, final, retryUp } = downshiftTrial(
+          session,
+          byHandle,
+          retries,
+        );
+        const costs = chain
+          .slice(1)
+          .map((retry) => listCostUsd(retry, pricing));
+        const listCostToDoneUsd =
+          isSettledSession(final) &&
+          entry.listCostUsd !== null &&
+          costs.every((cost) => cost !== null)
+            ? costs.reduce((total, cost) => total + cost, entry.listCostUsd)
+            : null;
+        entry.downshiftTrial = { final, retryUp, listCostToDoneUsd };
+      }
+      return entry;
+    });
 }
 
 function percentile(values: number[], quantile: number): number | null {
@@ -503,6 +531,117 @@ function routerComparison(entries: StatsEntry[], escalatedFrom: Set<string>) {
   };
 }
 
+function listCostSummary(values: (number | null)[]) {
+  const costs = values
+    .filter((cost) => cost !== null)
+    .sort((left, right) => left - right);
+  const count = costs.length;
+  return {
+    count,
+    median: count
+      ? (costs[Math.floor(count / 2)] + costs[Math.floor((count - 1) / 2)]) / 2
+      : null,
+    mean: count ? costs.reduce((total, cost) => total + cost, 0) / count : null,
+  };
+}
+
+function downshiftExperiment(entries: StatsEntry[]) {
+  const eligible = entries.filter(({ downshiftTrial }) => downshiftTrial);
+  const armsFor = (group: StatsEntry[]) =>
+    Object.fromEntries(
+      (["on", "off"] as const).map((arm) => {
+        const runs = group.filter(
+          ({ route }) => route?.experiments.downshift === arm,
+        );
+        const trials = runs.map(({ downshiftTrial }) => downshiftTrial!);
+        const costs = listCostSummary(
+          runs.map(({ listCostUsd }) => listCostUsd),
+        );
+        const trialCosts = listCostSummary(
+          trials.map(({ listCostToDoneUsd }) => listCostToDoneUsd),
+        );
+        const retryUp = trials.filter((trial) => trial.retryUp).length;
+        return [
+          arm,
+          {
+            n: runs.length,
+            settled: trials.filter(({ final }) => isSettledSession(final))
+              .length,
+            ratedGood: trials.filter(
+              ({ final }) => final.rating?.value === "good",
+            ).length,
+            ratedBad: trials.filter(
+              ({ final }) => final.rating?.value === "bad",
+            ).length,
+            failed: trials.filter(({ final }) => final.status === "failed")
+              .length,
+            retryUp,
+            retryUpPercent: percent(retryUp, runs.length),
+            followUpSends: runs.reduce(
+              (total, { outcome }) => total + outcome.followUpSends,
+              0,
+            ),
+            pricedSessions: costs.count,
+            medianListCostUsd: costs.median,
+            meanListCostUsd: costs.mean,
+            pricedTrials: trialCosts.count,
+            medianListCostToDoneUsd: trialCosts.median,
+            meanListCostToDoneUsd: trialCosts.mean,
+          },
+        ];
+      }),
+    );
+  const breakdown = (key: (entry: StatsEntry) => string) =>
+    Object.fromEntries(
+      [...grouped(eligible, key)].map(([name, group]) => {
+        const arms = armsFor(group);
+        return [
+          name,
+          {
+            arms,
+            sufficientSample: Object.values(arms).every(
+              ({ settled }) => settled >= DOWNSHIFT_MINIMUM_SAMPLE,
+            ),
+          },
+        ];
+      }),
+    );
+  return {
+    minimumSample: DOWNSHIFT_MINIMUM_SAMPLE,
+    arms: armsFor(eligible),
+    pairs: breakdown(({ session }) => downshiftPair(session)),
+    difficulty: breakdown(
+      ({ route }) => route?.judgments?.difficulty ?? "unknown",
+    ),
+  };
+}
+
+function downshiftLines(report: StatsReport["downshiftExperiment"]): string[] {
+  const shownCost = (cost: number | null) =>
+    cost === null ? "unknown" : dollars(cost);
+  const armLines = (arms: typeof report.arms) =>
+    Object.entries(arms).map(
+      ([arm, stats]) =>
+        `    ${arm === "on" ? "downshifted" : "eligible control"}: n=${stats.n}, ${stats.settled} settled, rated ${stats.ratedGood} good / ${stats.ratedBad} bad, failed ${stats.failed}, retry --up ${stats.retryUp} (${shown(stats.retryUpPercent)}), ${stats.followUpSends} follow-up sends; list cost median ${shownCost(stats.medianListCostUsd)}, mean ${shownCost(stats.meanListCostUsd)} (n=${stats.pricedSessions}/${stats.n}); list cost to done median ${shownCost(stats.medianListCostToDoneUsd)}, mean ${shownCost(stats.meanListCostToDoneUsd)} (n=${stats.pricedTrials}/${stats.n})`,
+    );
+  return [
+    `Downshift experiment (minimum ${report.minimumSample} settled sessions per arm per pair; descriptive; no winner inferred)`,
+    ...armLines(report.arms),
+    ...Object.entries(report.pairs).flatMap(
+      ([pair, { arms, sufficientSample }]) =>
+        sufficientSample
+          ? [`  ${pair}`, ...armLines(arms)]
+          : [
+              `  ${pair}: downshifted n=${arms.on.n} (${arms.on.settled} settled), control n=${arms.off.n} (${arms.off.settled} settled); insufficient`,
+            ],
+    ),
+    ...Object.entries(report.difficulty).flatMap(([difficulty, { arms }]) => [
+      `  difficulty ${difficulty}`,
+      ...armLines(arms),
+    ]),
+  ];
+}
+
 export function statsReport(input: {
   entries: StatsEntry[];
   window: StatsWindow;
@@ -536,6 +675,7 @@ export function statsReport(input: {
   }
   return {
     routerComparison: routerComparison(entries, escalatedFrom),
+    downshiftExperiment: downshiftExperiment(entries),
     window,
     sessions: entries.length,
     costUsd: cost,
@@ -751,6 +891,7 @@ export function formatStats(report: StatsReport): string {
       `    rated ${stats.ratedGood} good / ${stats.ratedBad} bad, failed ${stats.failedSessions}, retry --up ${stats.retryUp} (${shown(stats.retryUpPercent)}), provider refusals ${stats.providerRefusals}; delegated ${costText(stats)}`,
       `    router latency n=${stats.routerLatencySamples}: p50 ${shown(stats.routerLatencyP50Ms, "ms")}, p95 ${shown(stats.routerLatencyP95Ms, "ms")}; router cost $${stats.routerCostUsd.toFixed(6)} (n=${stats.routerCostSamples}/${stats.routes})`,
     ]),
+    ...downshiftLines(report.downshiftExperiment),
     "Models",
     ...Object.entries(report.models).map(
       ([model, stats]) =>

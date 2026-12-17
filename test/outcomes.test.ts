@@ -1,6 +1,7 @@
 import "./environment.ts";
 import { expect, test } from "bun:test";
 import {
+  recentDownshiftOutcomes,
   RECENT_OUTCOMES_WINDOW_MS,
   recentModelOutcomes,
   retriesByOriginal,
@@ -169,4 +170,87 @@ test("retriedBy is derived from the retries' retryOf, oldest first, ignoring any
   // A retry written without touching the original still counts: there is no second write to lose.
   expect(sessionOutcome(original, sessions).retried).toBe(true);
   expect(sessionOutcome(original, [original]).retried).toBe(false);
+});
+
+function downshiftSession(
+  index: number,
+  overrides: Partial<Session> = {},
+): Session {
+  return session({
+    handle: `downshift-${index}`,
+    route: {
+      kind: "routed",
+      experiments: { downshift: "on" },
+      downshift: {
+        eligible: true,
+        from: "claude:opus@high",
+        to: "codex:sol@high",
+      },
+    } as Session["route"],
+    rating: { value: "good", note: null, at: "" },
+    ...overrides,
+  });
+}
+
+test("downshift feedback gates on ten settled downshifted first runs within two weeks", () => {
+  const runs = Array.from({ length: 9 }, (_, index) => downshiftSession(index));
+  const control = downshiftSession(20);
+  control.route!.experiments.downshift = "off";
+  const ineligible = downshiftSession(21);
+  ineligible.route!.downshift!.eligible = false;
+  const retry = session({ handle: "retry", retryOf: runs[0].handle });
+  const unrelated = [
+    session({}),
+    control,
+    ineligible,
+    downshiftSession(22, { status: "running" }),
+    retry,
+    session({
+      handle: "recovery",
+      retryOf: retry.handle,
+      escalated: true,
+      status: "failed",
+      rating: { value: "bad", note: null, at: "" },
+    }),
+    downshiftSession(24, {
+      createdAt: new Date(START - RECENT_OUTCOMES_WINDOW_MS - 1).toISOString(),
+    }),
+    downshiftSession(25, { createdAt: new Date(START + 1).toISOString() }),
+  ];
+  expect(recentDownshiftOutcomes([...runs, ...unrelated], START)).toEqual([]);
+  const tenth = downshiftSession(9, {
+    status: "failed",
+    rating: { value: "bad", note: null, at: "" },
+  });
+  tenth.route!.downshift!.from = "claude:opus@xhigh";
+  tenth.route!.downshift!.to = "codex:sol@medium";
+  expect(
+    recentDownshiftOutcomes([...runs, tenth, ...unrelated], START),
+  ).toEqual([
+    "claude:opus → codex:sol: 8 of 10 downshifted runs rated good, 2 rated bad, 2 failed, 1 needed retry --up",
+  ]);
+  const unrated = downshiftSession(30, {
+    status: "stopped",
+    rating: undefined,
+  });
+  expect(recentDownshiftOutcomes([...runs, unrated], START)[0]).toContain(
+    "9 of 10 downshifted runs rated good",
+  );
+});
+
+test("downshift feedback keeps a compact deterministic size budget across pairs", () => {
+  const runs = Array.from({ length: 40 }, (_, pair) =>
+    Array.from({ length: 10 }, (_, index) => {
+      const run = downshiftSession(pair * 10 + index);
+      run.route!.downshift!.from = `claude:opus-${pair}@high`;
+      return run;
+    }),
+  ).flat();
+  const summaries = recentDownshiftOutcomes(runs, START);
+  expect(summaries.length).toBeGreaterThan(0);
+  expect(summaries.length).toBeLessThan(40);
+  expect(summaries.join("").length).toBeLessThanOrEqual(2_000);
+  expect(recentDownshiftOutcomes([...runs].reverse(), START)).toEqual(
+    summaries,
+  );
 });

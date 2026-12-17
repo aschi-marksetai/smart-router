@@ -30,6 +30,7 @@ import {
   shouldUseClaudeBrowser,
   type JevClient,
   type RouteDeps,
+  type RouteOptions,
   OPENROUTER_SYSTEM_ONE_URL,
   OPENROUTER_ZDR_URL,
   routeQuestions,
@@ -1622,6 +1623,7 @@ test("the default dependencies read recent outcomes from saved sessions", async 
         ratedBad: 0,
       },
     });
+    expect(await defaults.recentDownshifts?.()).toEqual([]);
     expect(defaults.random()).toBeLessThan(1);
     expect(await defaults.repoContext(directory)).toBeNull();
     expect(
@@ -2666,4 +2668,535 @@ test("reset-aware routes preserve inventory and adjusted gaps in routed, fallbac
   expect(routeSummary(JSON.parse(JSON.stringify(legacy)))?.pick).toBe(
     routed.pick,
   );
+});
+
+const downshiftPricing = {
+  anthropic: { models: { opus: { cost: { input: 1, output: 15 } } } },
+  openai: { models: { terra: { cost: { input: 100, output: 5 } } } },
+  openrouter: { models: { model: { cost: { input: 1, output: 1 } } } },
+};
+const downshiftProbabilities = {
+  "claude:opus": 0.8,
+  "codex:terra": 0.15,
+  "pi:openrouter/model": 0.05,
+};
+function downshiftDeps(overrides: Partial<RouteDeps> = {}): RouteDeps {
+  return deps({
+    config: {
+      ...config,
+      rules: { ...config.rules, experiments: { downshift: 1 } },
+    },
+    getQuota: async () => ({
+      quota: { claude: pool(50), codex: pool(50) },
+      ageMs: 0,
+    }),
+    loadPricing: async () => downshiftPricing,
+    client: {
+      systemOne: async () =>
+        judgedReply("claude:opus", downshiftProbabilities, "hard", 0.1),
+    },
+    ...overrides,
+  });
+}
+
+test("downshift selects the highest Jev probability at a strictly lower output price and records the control", async () => {
+  const result = record(await route("task", {}, downshiftDeps()));
+  expect(result).toMatchObject({
+    kind: "routed",
+    pick: "codex:terra@high",
+    rawPick: "claude:opus",
+    experiments: { downshift: "on" },
+    downshift: {
+      eligible: true,
+      from: "claude:opus@high",
+      to: "codex:terra@high",
+    },
+    shadow: { rawJev: "claude:opus@high", weighted: "claude:opus@high" },
+  });
+  expect(result.reason).toContain(
+    " · downshift experiment: codex:terra@high instead of claude:opus@high",
+  );
+  const off = record(
+    await route(
+      "task",
+      {},
+      downshiftDeps({
+        config: {
+          ...config,
+          rules: { ...config.rules, experiments: { downshift: 0 } },
+        },
+      }),
+    ),
+  );
+  expect(off.pick).toBe("claude:opus@high");
+  expect(off.experiments.downshift).toBe("off");
+  expect(off.downshift).toEqual(result.downshift);
+  expect(off.reason).not.toContain("downshift experiment");
+  const partial = downshiftDeps({
+    config: {
+      ...config,
+      rules: { ...config.rules, experiments: { downshift: 0.1 } },
+    },
+    random: () => 0.09,
+  });
+  expect(record(await route("task", {}, partial)).experiments.downshift).toBe(
+    "on",
+  );
+  expect(
+    record(await route("task", {}, { ...partial, random: () => 0.1 }))
+      .experiments.downshift,
+  ).toBe("off");
+});
+
+test.each([
+  [
+    {
+      previousAttempt: previousAttemptFrom({
+        harness: "codex",
+        model: "terra",
+        effort: "high",
+        status: "done",
+      }),
+    },
+    "retry",
+  ],
+  [{ refusalFallback: true }, "refusal fallback"],
+  [{ seats: 1 }, "panel"],
+  [{ seatSelection: true }, "panel"],
+  [{ minimumTier: 2 }, "role minimum tier"],
+] as const)("downshift excludes %j", async (options, skippedReason) => {
+  const result = record(await route("task", options, downshiftDeps()));
+  expect(result.downshift).toMatchObject({ eligible: false, skippedReason });
+  expect(result.experiments).not.toHaveProperty("downshift");
+});
+
+test.each([
+  ["taste", 0.5, "needs taste"],
+  ["taste", 1, "needs taste"],
+  ["browser", 0.5, "needs browser"],
+  ["browser", 1, "needs browser"],
+  ["missing", 0, "missing judgments"],
+] as const)(
+  "downshift excludes %s at %s",
+  async (kind, score, skippedReason) => {
+    const result = record(
+      await route(
+        "task",
+        {},
+        downshiftDeps({
+          client: {
+            systemOne: async () => {
+              const reply =
+                kind === "missing"
+                  ? jevReply("claude:opus", downshiftProbabilities)
+                  : judgedReply(
+                      "claude:opus",
+                      downshiftProbabilities,
+                      "hard",
+                      kind === "taste" ? score : 0.1,
+                    );
+              if (kind === "browser") reply.answers.needsBrowser.noul = score;
+              return reply;
+            },
+          },
+        }),
+      ),
+    );
+    expect(result.downshift).toMatchObject({ eligible: false, skippedReason });
+    expect(result.experiments.downshift).toBeUndefined();
+  },
+);
+
+test("downshift includes scores below the threshold and clamps the original effort on the cheaper target", async () => {
+  const result = record(
+    await route(
+      "task",
+      {},
+      downshiftDeps({
+        client: {
+          systemOne: async () => {
+            const reply = judgedReply(
+              "claude:opus",
+              {
+                ...downshiftProbabilities,
+                "pi:openrouter/model": 0.19,
+                "codex:terra": 0.01,
+              },
+              "hard",
+              0.49,
+            );
+            reply.answers.needsBrowser.noul = 0.49;
+            return reply;
+          },
+        },
+      }),
+    ),
+  );
+  expect(result.downshift?.to).toBe("pi:openrouter/model@medium");
+  expect(result.pick).toBe("pi:openrouter/model@medium");
+  const explicitEffort = record(
+    await route(
+      "task",
+      { effort: "high" },
+      downshiftDeps({
+        config: {
+          ...config,
+          models: config.models.map((model) =>
+            model.id === "codex:terra" ? { ...model, efforts: ["low"] } : model,
+          ),
+          rules: { ...config.rules, experiments: { downshift: 1 } },
+        },
+        doctor: async () => ({
+          ...detection,
+          candidates: ["claude:opus@high", "codex:terra@low"],
+        }),
+      }),
+    ),
+  );
+  expect(explicitEffort.pick).toBe("claude:opus@high");
+  expect(explicitEffort.downshift?.skippedReason).toBe(
+    "no cheaper candidate at the required effort",
+  );
+});
+
+test("downshift honors the verification-worker floor and xhigh ceiling", async () => {
+  for (const effort of ["xhigh", "max"]) {
+    const dependencies = downshiftDeps();
+    dependencies.config = {
+      ...dependencies.config,
+      models: config.models.map((model) =>
+        model.id === "codex:terra"
+          ? { ...model, efforts: ["medium", effort] }
+          : model,
+      ),
+    };
+    dependencies.doctor = async () => ({
+      ...detection,
+      candidates: ["claude:opus@high", "codex:terra@medium"],
+    });
+    const result = record(
+      await route("task", { role: "verification-worker" }, dependencies),
+    );
+    if (effort === "xhigh") {
+      expect(result.pick).toBe("codex:terra@xhigh");
+    } else {
+      expect(result.pick).toBe("claude:opus@high");
+      expect(result.downshift).toMatchObject({
+        eligible: false,
+        skippedReason: "no cheaper candidate at the required effort",
+      });
+    }
+  }
+});
+
+test.each([
+  [
+    "equal and higher prices",
+    {
+      ...downshiftPricing,
+      openai: { models: { terra: { cost: { output: 15 } } } },
+      openrouter: { models: { model: { cost: { output: 16 } } } },
+    },
+  ],
+  ["missing prices", null],
+  ["missing source price", { openai: downshiftPricing.openai }],
+  ["missing target prices", { anthropic: downshiftPricing.anthropic }],
+] as const)("downshift excludes routes with %s", async (_name, pricing) => {
+  const result = record(
+    await route(
+      "task",
+      {},
+      downshiftDeps({ loadPricing: async () => pricing }),
+    ),
+  );
+  expect(result.downshift).toMatchObject({
+    eligible: false,
+    skippedReason: "no cheaper candidate",
+  });
+});
+
+const downshiftFilterCases: [string, RouteOptions, Partial<RouteDeps>][] = [
+  [
+    "availability",
+    {},
+    {
+      doctor: async () => ({
+        ...detection,
+        candidates: ["claude:opus@high", "pi:openrouter/model@medium"],
+      }),
+    },
+  ],
+  ["vendor exclusion", { excludeVendor: ["openai"] }, {}],
+  ["distinctness", { distinctFrom: ["codex:terra"] }, {}],
+  [
+    "confidentiality",
+    { confidential: true },
+    {
+      config: {
+        ...config,
+        rules: {
+          ...config.rules,
+          experiments: { downshift: 1 },
+          confidentialExcludedModels: ["codex:terra"],
+        },
+      },
+    },
+  ],
+  [
+    "ignored models",
+    {},
+    {
+      config: {
+        ...config,
+        ignoredModels: ["codex:terra"],
+        rules: { ...config.rules, experiments: { downshift: 1 } },
+      },
+    },
+  ],
+  [
+    "pool hard limit",
+    {},
+    {
+      getQuota: async () => ({
+        quota: { claude: pool(50), codex: pool(95) },
+        ageMs: 0,
+      }),
+    },
+  ],
+  [
+    "model hard limit",
+    {},
+    {
+      getQuota: async () => ({
+        quota: {
+          claude: pool(50),
+          codex: pool(50, 0, [
+            {
+              label: "terra",
+              usedPercent: 95,
+              resetsAt: "",
+              paceGap: 0,
+              models: ["codex:terra"],
+            },
+          ]),
+        },
+        ageMs: 0,
+      }),
+    },
+  ],
+];
+test.each(downshiftFilterCases)(
+  "downshift respects %s",
+  async (_name, options, overrides) => {
+    const result = record(
+      await route("task", options, downshiftDeps(overrides)),
+    );
+    expect(result.pick).toBe("pi:openrouter/model@medium");
+  },
+);
+
+const downshiftHarnessCases: RouteOptions[] = [
+  { claudeOnly: true },
+  { harnessOnly: "claude" as const },
+  { confined: true },
+  { appendSystemPromptFile: "/repo/system.md", excludeVendor: ["openai"] },
+];
+test.each(downshiftHarnessCases)(
+  "downshift respects harness requirements %j",
+  async (options) => {
+    const result = record(await route("task", options, downshiftDeps()));
+    expect(result.downshift).toMatchObject({
+      eligible: false,
+      skippedReason: "no cheaper candidate",
+    });
+  },
+);
+
+test("pins and routing failures record why downshift did not apply", async () => {
+  const pinned = await pinnedRoute(
+    config.models[0],
+    "high",
+    {},
+    downshiftDeps(),
+  );
+  expect(pinned.downshift).toMatchObject({
+    eligible: false,
+    skippedReason: "pinned by caller",
+  });
+  expect(pinned.experiments.downshift).toBeUndefined();
+  const fallback = record(
+    await route(
+      "task",
+      {},
+      downshiftDeps({
+        client: {
+          systemOne: async () => {
+            throw new Error("offline");
+          },
+        },
+      }),
+    ),
+  );
+  expect(fallback.downshift).toMatchObject({
+    eligible: false,
+    skippedReason: "fallback",
+  });
+  expect(fallback.experiments.downshift).toBeUndefined();
+});
+
+test("retries inherit the downshift assignment and --up restores the exact original model and effort", async () => {
+  const first = record(await route("task", {}, downshiftDeps()));
+  const retryOptions = {
+    priorRoute: first,
+    previousAttempt: previousAttemptFrom({
+      harness: "codex",
+      model: "terra",
+      effort: "high",
+      status: "done",
+    }),
+  };
+  const retry = record(await route("task", retryOptions, downshiftDeps()));
+  expect(retry.experiments.downshift).toBe("on");
+  expect(retry.downshift).toMatchObject({
+    ...first.downshift,
+    eligible: false,
+    skippedReason: "retry",
+  });
+  const recoveryOptions = {
+    ...retryOptions,
+    recoverDownshift: true,
+    strongerThan: { modelId: "codex:terra", effort: "high" },
+  };
+  const recovery = record(
+    await route(
+      "task",
+      recoveryOptions,
+      downshiftDeps({
+        client: {
+          systemOne: async () => {
+            throw new Error("must not call Jev");
+          },
+        },
+      }),
+    ),
+  );
+  expect(recovery.pick).toBe("claude:opus@high");
+  expect(recovery.experiments.downshift).toBe("on");
+  expect(recovery.downshift?.eligible).toBe(false);
+  expect(recovery.reason).toContain("downshift recovery: claude:opus@high");
+  await expect(
+    route(
+      "task",
+      { ...recoveryOptions, excludeVendor: ["anthropic"] },
+      downshiftDeps(),
+    ),
+  ).rejects.toThrow("Downshift control");
+  await expect(
+    route(
+      "task",
+      { ...recoveryOptions, effort: "low" },
+      downshiftDeps({
+        config: {
+          ...config,
+          models: config.models.map((model) =>
+            model.id === "claude:opus"
+              ? { ...model, efforts: ["low", "high"] }
+              : model,
+          ),
+        },
+      }),
+    ),
+  ).rejects.toThrow("original effort high");
+  await expect(
+    route(
+      "task",
+      recoveryOptions,
+      downshiftDeps({
+        getQuota: async () => ({
+          quota: { claude: pool(95), codex: pool(50) },
+          ageMs: 0,
+        }),
+      }),
+    ),
+  ).rejects.toThrow("Downshift control");
+  const control = record(
+    await route(
+      "task",
+      {},
+      downshiftDeps({
+        config: {
+          ...config,
+          rules: { ...config.rules, experiments: { downshift: 0 } },
+        },
+      }),
+    ),
+  );
+  const controlRetry = record(
+    await route("task", { priorRoute: control }, downshiftDeps()),
+  );
+  expect(controlRetry.experiments.downshift).toBe("off");
+  expect(controlRetry.pick).toBe("claude:opus@high");
+  const pinRetry = await pinnedRoute(
+    config.models[0],
+    "high",
+    { priorRoute: first },
+    downshiftDeps(),
+  );
+  expect(pinRetry.experiments.downshift).toBe("on");
+  expect(pinRetry.downshift?.eligible).toBe(false);
+});
+
+test("downshift feedback is supplied to Jev only with outcomeFeedback on", async () => {
+  const states: any[] = [];
+  const dependencies = downshiftDeps({
+    recentDownshifts: async () => [
+      "claude:opus@high → codex:terra@high: 10 of 10 downshifted runs rated good",
+    ],
+    client: {
+      systemOne: async ({ state }) => {
+        states.push(state);
+        return judgedReply("claude:opus", downshiftProbabilities, "hard", 0);
+      },
+    },
+  });
+  for (const outcomeFeedback of [1, 0])
+    await route(
+      "task",
+      {},
+      {
+        ...dependencies,
+        config: {
+          ...dependencies.config,
+          rules: {
+            ...dependencies.config.rules,
+            experiments: { outcomeFeedback },
+          },
+        },
+      },
+    );
+  expect(states[0].recentDownshifts).toHaveLength(1);
+  expect(states[1]).not.toHaveProperty("recentDownshifts");
+});
+
+test("downshift uses the policy pick as its control even when Jev picked another model", async () => {
+  const dependencies = downshiftDeps();
+  dependencies.config = {
+    ...dependencies.config,
+    rules: { ...dependencies.config.rules, policy: "judgments" },
+  };
+  dependencies.client = {
+    systemOne: async () =>
+      judgedReply("claude:opus", downshiftProbabilities, "bounded", 0.1),
+  };
+  const result = record(await route("task", {}, dependencies));
+  expect(result).toMatchObject({
+    policy: "judgments",
+    rawPick: "claude:opus",
+    pick: "pi:openrouter/model@medium",
+    downshift: {
+      from: "codex:terra@high",
+      to: "pi:openrouter/model@medium",
+      eligible: true,
+    },
+  });
 });

@@ -127,10 +127,19 @@ These are less proven than the balancing above, so each one is recorded on every
 
 **Experiments.** `rules.experiments` gives each feature the probability of its "on" arm, drawn per route with crypto randomness and recorded as `experiments`. 0 or 1 pins an arm.
 
-| Experiment        | Default | "on" adds to what Jev sees                                                                                  |
+| Experiment        | Default | "on" behavior                                                                                               |
 | ----------------- | ------- | ----------------------------------------------------------------------------------------------------------- |
 | `repoContext`     | 0.5     | tracked file count, top five extensions and whether tests exist, from `git ls-files` (skipped after 300 ms) |
 | `outcomeFeedback` | 0.5     | each candidate's last 14 days: runs, failed, retried, escalated from, rated good, rated bad                 |
+| `downshift`       | 0       | runs eligible first routes on a cheaper model; see below                                                    |
+
+**Downshift experiment.** Set `rules.experiments.downshift` to the probability of running an eligible first route on a cheaper model (default 0; 0 and 1 pin the arm). Only policy routes qualify: no retries, provider-refusal fallback, `send`, concrete `--model` pins, routing fallback, `--seats` panels, or roles with a minimum tier. Jev must supply judgments with `needsTaste < 0.5` and `needsBrowser < 0.5`. Missing judgments or pricing make the route ineligible.
+
+The target is the highest Jev-probability candidate with a strictly lower list price per output token, using CodexBar's pricing cache. It must pass the original route's availability, hard quota limits, exclusions, confidentiality, constraints, distinctness and harness requirements. Equal prices never qualify; probability ties keep catalog order. Effort is the original pick's effort clamped to the target's supported efforts. An eligible control records the same hypothetical target without running it.
+
+`experiments.downshift` records `on` or `off` only for eligible first routes; retries inherit that arm and never downshift again. `downshift` records eligibility, the original `from` pick, the hypothetical `to` pick (both include effort), and `skippedReason` when ineligible. The shared reason identifies an actual downshift across CLI, launches, T3, OpenClaw and the Claude plugin. Judge and rate it normally; use `retry --up` if it misses. Recovery goes directly to the original model at its saved effort without another Jev call, retaining existing restrictions. If that control no longer passes constraints, availability or hard quotas, recovery reports an error; conflicting explicit effort is rejected.
+
+`stats` and `stats --json` include a **Downshift experiment** section (`downshiftExperiment` in JSON): downshifted versus eligible control, with n, settled sessions, good/bad ratings, failures, retry-up count/rate, follow-up sends, and median/mean measured list cost with coverage. Missing costs remain unknown. Retries are not samples of their own: every session in a retry chain is attributed to the first run, which counts as needing `retry --up` if any retry in its chain escalated and takes its final status and rating from the last attempt. Each arm also reports cost to done, the summed list cost of the first run and all its retries. Settled means done, failed or stopped. Breakdowns cover `from → to` model pairs (effort is kept in the route record but not in the pair key) and difficulty. Pair outcome lines require 30 settled sessions in each arm; smaller pairs show counts and “insufficient”. No winner is inferred. With `outcomeFeedback` on, Jev also sees compact per-pair summaries from the same 14-day window after 10 settled downshifted runs, bounded to 2,000 characters; unrated runs are not treated as good.
 
 **Router A/B test.** Add an optional top-level `challenger`, a complete `jev` configuration plus `share`:
 
@@ -175,16 +184,18 @@ In both harnesses only a deny or exit code 2 blocks a call. A missing `smart-rou
 
 Every session saves a route record (`route`, version 2), whether it was routed, pinned, launched for T3 or retried. `smart-router route` prints the same record and `status <handle>` shows it.
 
-| Field                                                     | Meaning                                                                                            |
-| --------------------------------------------------------- | -------------------------------------------------------------------------------------------------- |
-| `kind`                                                    | `routed`, `pinned` or `fallback`                                                                   |
-| `pick`, `reason`                                          | what ran, and why in one line built from the fields below                                          |
-| `rawPick`, `probabilities`, `confidence`, `lowConfidence` | Jev's own answer                                                                                   |
-| `weights`, `weightedScores`, `tiltChanged`                | the pace tilt and whether it changed the pick                                                      |
-| `excluded`, `limitsRelaxed`                               | each dropped candidate with its reason and kind (`quota`, `scope`, `confidential`, `escalation`)   |
-| `warnings`                                                | pin warnings, a T3 thread running a different model than planned, a judgment policy without a pick |
-| `policy`, `judgments`, `shadow`, `experiments`            | which policy picked, Jev's task judgments, the other policies' picks and the experiment arms       |
-| `inputs`                                                  | hint, quota snapshot and its age, preferences SHA-256, Jev model asked and served, latencies       |
+| Field                                                     | Meaning                                                                                                         |
+| --------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------- |
+| `kind`                                                    | `routed`, `pinned` or `fallback`                                                                                |
+| `pick`, `reason`                                          | what ran, and why in one line built from the fields below                                                       |
+| `rawPick`, `probabilities`, `confidence`, `lowConfidence` | Jev's own answer                                                                                                |
+| `weights`, `weightedScores`, `tiltChanged`                | the pace tilt and whether it changed the pick                                                                   |
+| `excluded`, `limitsRelaxed`                               | each dropped candidate with its reason and kind (`quota`, `scope`, `confidential`, `escalation`)                |
+| `warnings`                                                | pin warnings, a T3 thread running a different model than planned, a judgment policy without a pick              |
+| `policy`, `judgments`, `shadow`, `experiments`            | which policy picked, Jev's task judgments, the other policies' picks and the experiment arms                    |
+| `experiments.downshift`                                   | eligible first-route assignment (`on` / `off`); inherited on retries                                            |
+| `downshift.eligible`, `from`, `to`, `skippedReason`       | eligibility, original and hypothetical target picks with effort, or the exclusion reason; absent on old records |
+| `inputs`                                                  | hint, quota snapshot and its age, preferences SHA-256, Jev model asked and served, latencies                    |
 
 Session records also carry `promptSha256`, `retryOf`, `escalated`, `rating` and a caller-chosen `permissionMode`. `session.started` events and `sessions` rows carry a short route summary (`kind`, `pick`, `reason`, `warnings`, `tiltChanged`, `lowConfidence`). `stats --export <file>` writes one JSON line per session with the route record and its outcome.
 

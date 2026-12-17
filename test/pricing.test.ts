@@ -4,6 +4,7 @@ import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
+  outputTokenPrice,
   listCostUsd,
   loadPricing,
   PRICING_CACHE_PATH,
@@ -249,4 +250,22 @@ test("upper pricing uses the largest context tier when the legacy long-context f
     },
   };
   expect(listCostUsd(session, legacy, "longContext")).toBe(14);
+});
+
+test("output-token price ignores input cost and rejects unknown or invalid rates", () => {
+  const model = { harness: "codex" as const, model: "gpt-6-luna" };
+  expect(outputTokenPrice(model, catalog)).toBe(0.5 / 1_000_000);
+  expect(outputTokenPrice(model, null)).toBeNull();
+  for (const output of [undefined, "1", -1, NaN, Infinity]) {
+    expect(
+      outputTokenPrice(model, {
+        openai: { models: { "gpt-6-luna": { cost: { output } } } },
+      }),
+    ).toBeNull();
+  }
+  expect(
+    outputTokenPrice(model, {
+      openai: { models: { "gpt-6-luna": { cost: { output: 0 } } } },
+    }),
+  ).toBe(0);
 });

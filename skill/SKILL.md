@@ -77,6 +77,14 @@ Spawn, `route`, and `route --launch` assign an arm using the same routing client
 
 `stats` (also `--json`) reports per-arm sample sizes, default-model and lower-effort/cheaper-tier pick shares, ratings, failures, retry-up rate, refusals, delegated cost, router latency p50/p95, reported router cost and challenger errors. Costs include coverage counts. At least 30 settled sessions per arm are needed for a sufficient sample; no winner is inferred. Keep rating outcomes as usual. OpenClaw and the Claude plugin display the shared reason without adapter changes; quota pool balance is unaffected.
 
+### Downshift experiment
+
+`rules.experiments.downshift` is the probability of a cheaper eligible first route (default 0; 0 or 1 pins it). Eligibility requires policy routing, a single pick, no role minimum tier, usable judgments with taste below 0.5, browser need below 0.5, and a priced cheaper target. Pins, routing fallback, refusal fallback, retries, sends and panels are ineligible. The target has the highest Jev probability among candidates passing all original filters, including hard quota limits, with a strictly lower list output-token price. Effort is the original pick's effort clamped to the target's supported efforts.
+
+Relay the shared reason identifying the downshift. Judge and rate the result normally; if it misses, use `retry --up`. That restores the original `from` model at its saved effort without another Jev call. Existing restrictions still apply; recovery errors if the control is unavailable or violates current constraints or hard limits. Conflicting explicit effort is rejected. Retries retain the arm and never downshift again. `experiments.downshift` records on/off; `downshift` stores eligibility, `from`, hypothetical `to` (both with effort), and any skipped reason. Eligible controls also record their hypothetical target.
+
+`stats` and `stats --json` report downshifted versus eligible controls: n, settled, ratings, failures, retry-up rate, follow-up sends, and median/mean measured list cost with coverage, by pair and difficulty. Pair outcome lines require 30 settled sessions in each arm; smaller pairs show counts and insufficient. No winner is inferred. Retries are not new samples. With `outcomeFeedback` on, the same 14-day feedback includes pairs with at least 10 settled downshifted runs, within a 2,000-character budget. Unknown costs and unrated runs remain unknown.
+
 ## Continue
 
 ```sh

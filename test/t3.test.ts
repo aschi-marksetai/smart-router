@@ -1,6 +1,18 @@
 import { restoreEnvironmentVariable } from "./environment.ts";
 import { afterEach, beforeEach, expect, test } from "bun:test";
-import { chmod, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { sendT3Steer } from "../src/t3-mcp.ts";
+import { runCli, DEFAULT_DEPS } from "../src/cli.ts";
+import { createHash } from "node:crypto";
+import {
+  chmod,
+  mkdir,
+  mkdtemp,
+  readFile,
+  rm,
+  stat,
+  symlink,
+  writeFile,
+} from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -75,6 +87,8 @@ import {readFileSync,appendFileSync,writeFileSync} from "node:fs";
 const argv=process.argv.slice(2), file=${JSON.stringify(fixture)}, calls=${JSON.stringify(calls)};
 const input=await Bun.stdin.text(), value=JSON.parse(readFileSync(file,"utf8"));
 appendFileSync(calls,JSON.stringify({argv,input,start:Date.now()})+"\\n");
+if(argv[0]==="mcp"){console.log(JSON.stringify({url:value.url}));process.exit(0);}
+if(argv[0]==="auth"){console.log(JSON.stringify({credential:"fake-pairing-secret"}));process.exit(value.failPairing?1:0);}
 if(value.delayMs){await Bun.sleep(value.delayMs);appendFileSync(calls,JSON.stringify({argv,input,end:Date.now()})+"\\n");}
 if(value.fail||(argv[1]==="send"&&value.failSend)||(argv.at(-1)==="1"&&value.failResult)){console.error(value.failSend??value.failResult??(typeof value.fail==="string"?value.fail:"fake T3 failure"));process.exit(1);}
 if(argv[1]==="show"&&value.views?.length){const shown=value.views.shift();writeFileSync(file,JSON.stringify(value));if(argv.at(-1)==="0")shown.messages=[];console.log(JSON.stringify(shown));process.exit(0);}
@@ -196,7 +210,10 @@ test("routine sweeps read zero messages; settled status caches result for wait a
 });
 test("T3 send queues while busy and wake sends without waiting for the current turn", async () => {
   session = await attachT3Session(session.handle, TEST_T3_THREAD_ID);
-  expect(cli(["send", session.handle, "queued message"]).json.sent).toBe(true);
+  expect(cli(["send", session.handle, "queued message"]).json).toMatchObject({
+    sent: true,
+    queued: true,
+  });
   session = await loadSession(session.handle);
   session.wakes = [
     {
@@ -796,4 +813,412 @@ test("attach handles a route record saved before warnings existed", async () => 
     "T3 thread runs claude-other, not the planned test",
   ]);
   expect(attached.t3ThreadId).toBe(TEST_T3_THREAD_ID);
+});
+
+const fakeToken = "fake-oauth-secret";
+const credentialFile = () => join(directory, "t3-oauth");
+async function invoke(...args: string[]) {
+  let stdout = "",
+    stderr = "",
+    exitCode: number | undefined;
+  await runCli(args, {
+    ...DEFAULT_DEPS,
+    stdout: (text) => {
+      stdout += text;
+    },
+    stderr: (text) => {
+      stderr += text;
+    },
+    exit: (code) => {
+      exitCode = code;
+    },
+  });
+  expect(stdout + stderr).not.toContain(fakeToken);
+  expect(stdout + stderr).not.toContain("fake-pairing-secret");
+  return { json: JSON.parse(stdout), exitCode };
+}
+
+async function fakeMcp() {
+  const requests: { path: string; headers: Headers; body: any }[] = [];
+  const server = Bun.serve({
+    hostname: "127.0.0.1",
+    port: 0,
+    async fetch(request): Promise<Response> {
+      const path = new URL(request.url).pathname;
+      const input = await request.text();
+      const body = input.startsWith("{")
+        ? JSON.parse(input)
+        : Object.fromEntries(new URLSearchParams(input));
+      requests.push({ path, headers: request.headers, body });
+      if (path === "/oauth/mcp/register")
+        return Response.json({ client_id: "test-client" }, { status: 201 });
+      if (path === "/oauth/mcp/decision") {
+        const auth = body.authorization;
+        const query = new URLSearchParams({
+          state: mock.badState ? "wrong" : auth.state,
+          iss: mock.origin,
+          code: "test-code",
+        });
+        return Response.json({ redirectTo: auth.redirect_uri + "?" + query });
+      }
+      if (path === "/oauth/mcp/token") {
+        if (mock.blockSave) await mkdir(credentialFile());
+        return Response.json({
+          access_token: fakeToken,
+          expires_in: mock.lifetime,
+        });
+      }
+      if (path === "/oauth/mcp/revoke")
+        return new Response(null, { status: mock.revokeStatus });
+      if (request.method === "DELETE")
+        return new Response(null, { status: 404 });
+      if (body.method === "notifications/initialized")
+        return new Response(null, { status: 202 });
+      if (body.method === "initialize")
+        return Response.json(
+          { id: body.id, result: { protocolVersion: "2025-06-18" } },
+          { headers: { "mcp-session-id": "test-session" } },
+        );
+      if (mock.failure)
+        return new Response(fakeToken, { status: mock.failure });
+      const result = {
+        isError: mock.refuse,
+        structuredContent: {
+          threadId: TEST_T3_THREAD_ID,
+          runId: mock.runId,
+          delivery: mock.delivery,
+        },
+      };
+      const reply = { id: body.id, result };
+      if (!mock.stream) return Response.json(reply);
+      return new Response(
+        "event: message\ndata: " + JSON.stringify(reply) + "\n\n",
+        { headers: { "content-type": "text/event-stream" } },
+      );
+    },
+  });
+  const mock = {
+    origin: server.url.origin,
+    requests,
+    runId: "run-1",
+    delivery: "steered",
+    stream: false,
+    lifetime: 30 * 86400,
+    badState: false,
+    blockSave: false,
+    failure: 0,
+    refuse: false,
+    revokeStatus: 200,
+    calls: () =>
+      requests
+        .filter((item) => item.body.method === "tools/call")
+        .map((item) => item.body.params.arguments),
+    [Symbol.dispose]() {
+      server.stop(true);
+    },
+  };
+  const data = JSON.parse(await readFile(fixture, "utf8"));
+  await writeFile(
+    fixture,
+    JSON.stringify({ ...data, url: mock.origin + "/mcp" }),
+  );
+  return mock;
+}
+
+test("T3 OAuth binds PKCE, issuer and state, keeps secrets private, warns before expiry and revokes before deleting", async () => {
+  using mock = await fakeMcp();
+  expect((await invoke("t3", "status")).json.signedIn).toBe(false);
+  mock.lifetime = 86400;
+  expect((await invoke("t3", "login")).exitCode).toBe(0);
+  const [registration, decision, token] = mock.requests;
+  expect(registration.path).toBe("/oauth/mcp/register");
+  expect(decision.body.decision).toEqual({
+    _tag: "pairing-code",
+    access: "full-access",
+    code: "fake-pairing-secret",
+  });
+  expect(decision.body.authorization).toMatchObject({
+    resource: mock.origin + "/mcp",
+    client_id: "test-client",
+    redirect_uri: registration.body.redirect_uris[0],
+    code_challenge_method: "S256",
+    code_challenge: createHash("sha256")
+      .update(token.body.code_verifier)
+      .digest("base64url"),
+  });
+  expect(token.body.code).toBe("test-code");
+  expect(token.headers.get("content-type")).toContain(
+    "application/x-www-form-urlencoded",
+  );
+  expect((await history())[1].argv).toEqual([
+    "auth",
+    "pairing",
+    "create",
+    "--scope",
+    "orchestration:read",
+    "--scope",
+    "orchestration:operate",
+    "--scope",
+    "settings:write",
+    "--scope",
+    "source-control:write",
+    "--ttl",
+    "2m",
+    "--label",
+    "smart-router",
+    "--json",
+  ]);
+  expect((await stat(credentialFile())).mode & 0o777).toBe(0o600);
+  expect((await invoke("t3", "status")).json).toMatchObject({
+    signedIn: true,
+    expiresAt: expect.any(String),
+    warning: expect.stringContaining("soon"),
+  });
+  expect((await invoke("t3", "login")).exitCode).toBe(1);
+  mock.revokeStatus = 503;
+  expect((await invoke("t3", "logout")).exitCode).toBe(1);
+  expect(await Bun.file(credentialFile()).exists()).toBe(true);
+  mock.revokeStatus = 200;
+  expect((await invoke("t3", "logout")).exitCode).toBe(0);
+  expect(mock.requests.at(-1)).toMatchObject({
+    path: "/oauth/mcp/revoke",
+    body: { token: fakeToken },
+  });
+  expect(await Bun.file(credentialFile()).exists()).toBe(false);
+  expect((await invoke("t3", "logout")).exitCode).toBe(0);
+});
+
+test("T3 login rejects mismatched state, failed pairing, insecure URLs and state inside a repository", async () => {
+  using mock = await fakeMcp();
+  mock.badState = true;
+  expect((await invoke("t3", "login")).json.error).toContain("sign-in failed");
+  expect(mock.requests).toHaveLength(2);
+  await writeFile(
+    fixture,
+    JSON.stringify({ url: mock.origin + "/mcp", failPairing: true }),
+  );
+  expect((await invoke("t3", "login")).json.error).toContain("pairing");
+  await writeFile(fixture, JSON.stringify({ url: "http://lan.invalid/mcp" }));
+  expect((await invoke("t3", "login")).json.error).toContain("HTTPS");
+  await mkdir(join(directory, ".git"));
+  expect((await invoke("t3", "login")).json.error).toContain("outside");
+  expect(await Bun.file(credentialFile()).exists()).toBe(false);
+});
+
+test("T3 steer refuses raw ids, unattached, missing, expired, over-readable and offline credentials without queueing", async () => {
+  using mock = await fakeMcp();
+  const steer = () => invoke("steer", session.handle, "redirect");
+  expect((await invoke("steer", TEST_T3_THREAD_ID, "redirect")).exitCode).toBe(
+    1,
+  );
+  expect(
+    (await invoke("steer", "../" + session.handle, "redirect")).exitCode,
+  ).toBe(1);
+  expect((await steer()).json.error).toContain("Attach");
+  session = await attachT3Session(session.handle, TEST_T3_THREAD_ID);
+  expect((await steer()).json.error).toContain("t3 login");
+  await writeFile(
+    credentialFile(),
+    JSON.stringify({ origin: mock.origin, token: fakeToken, expiresAt: 1 }),
+    { mode: 0o600 },
+  );
+  expect((await steer()).json.error).toContain("expired");
+  await chmod(credentialFile(), 0o644);
+  expect((await steer()).json.error).toContain("0600");
+  await chmod(credentialFile(), 0o600);
+  expect(mock.requests).toHaveLength(0);
+  expect((await invoke("t3", "login")).exitCode).toBe(0);
+  mock.failure = 401;
+  expect((await steer()).json.error).toContain("t3 login");
+  mock.failure = 0;
+  mock.runId = "";
+  expect((await steer()).json.error).toContain("Invalid T3 response");
+  mock.refuse = true;
+  expect((await steer()).json.error).toContain("refused");
+  mock[Symbol.dispose]();
+  expect((await steer()).json.error).toContain("Start T3");
+  await view({ status: "completed" });
+  expect((await steer()).json.error).toContain("running");
+  await writeFile(fixture, JSON.stringify({ fail: true }));
+  expect((await steer()).json.error).toContain("Start T3");
+  expect((await history()).some((call) => call.argv[1] === "send")).toBe(false);
+});
+
+test.each([false, true])(
+  "T3 steers and in-run restarts keep the active run, including pending queued work (interrupt=%s)",
+  async (interrupt) => {
+    using mock = await fakeMcp();
+    mock.delivery = interrupt ? "restarted" : "steered";
+    mock.stream = interrupt;
+    session.harness = "codex";
+    await saveSession(session);
+    session = await attachT3Session(session.handle, TEST_T3_THREAD_ID);
+    expect((await invoke("t3", "login")).exitCode).toBe(0);
+    await view({ runCount: 1, activeRunId: "run-1" });
+    const steer = () =>
+      invoke(
+        "steer",
+        session.handle,
+        "redirect",
+        ...(interrupt ? ["--interrupt"] : []),
+      );
+    expect(await steer()).toMatchObject({
+      exitCode: 0,
+      json: { interrupted: interrupt, delivery: mock.delivery, runId: "run-1" },
+    });
+    const call = mock.requests.find(
+      (item) => item.body.method === "tools/call",
+    )!;
+    expect(call.headers.get("authorization")).toBe("Bearer " + fakeToken);
+    expect(call.headers.get("mcp-session-id")).toBe("test-session");
+    expect(call.body.params).toEqual({
+      name: "t3_thread_send",
+      arguments: {
+        threadId: TEST_T3_THREAD_ID,
+        message: "redirect",
+        mode: interrupt ? "restart" : "steer",
+        clientRequestId: expect.any(String),
+      },
+    });
+    expect((await loadSession(session.handle)).t3ExpectedRunId).toBeUndefined();
+    await view({ status: "completed", runCount: 1 });
+    expect(cli(["wait", session.handle, "--timeout", "1"]).json.result).toBe(
+      "final reply",
+    );
+    await view({ runCount: 1, activeRunId: "run-1" });
+    await sendT3Session(session, "queued");
+    await view({ runCount: 1, activeRunId: "run-1" });
+    expect((await steer()).exitCode).toBe(0);
+    expect(await loadSession(session.handle)).toMatchObject({
+      t3ExpectedRunId: "run-2",
+      t3BaselineRunCount: 1,
+    });
+  },
+);
+
+test("a lost T3 steer keeps its request id across a different successful steer", async () => {
+  using mock = await fakeMcp();
+  await attachT3Session(session.handle, TEST_T3_THREAD_ID);
+  expect((await invoke("t3", "login")).exitCode).toBe(0);
+  const steer = (message: string) => invoke("steer", session.handle, message);
+  mock.failure = 502;
+  expect((await steer("A")).exitCode).toBe(1);
+  mock.failure = 0;
+  expect((await steer("B")).exitCode).toBe(0);
+  const unresolved = (await loadSession(session.handle)).t3PendingSteers;
+  expect(Object.values(unresolved ?? {})).toEqual([
+    { clientRequestId: mock.calls()[0].clientRequestId, mode: "steer" },
+  ]);
+  expect((await steer("A")).exitCode).toBe(0);
+  const [first, other, retry] = mock.calls();
+  expect(other.clientRequestId).not.toBe(first.clientRequestId);
+  expect(retry.clientRequestId).toBe(first.clientRequestId);
+  expect((await loadSession(session.handle)).t3PendingSteers).toBeUndefined();
+});
+
+test("a retried T3 restart reuses its request id and waits past the interrupted run for the replacement", async () => {
+  using mock = await fakeMcp();
+  session = await attachT3Session(session.handle, TEST_T3_THREAD_ID);
+  expect((await invoke("t3", "login")).exitCode).toBe(0);
+  mock.delivery = "restarted";
+  mock.runId = "run-2";
+  await view({ runCount: 1, activeRunId: "run-1" });
+  const restart = () =>
+    invoke("steer", session.handle, "restart now", "--interrupt");
+  session.t3PendingSteer = {
+    digest: createHash("sha256")
+      .update(JSON.stringify([TEST_T3_THREAD_ID, "restart", "restart now"]))
+      .digest("hex"),
+    clientRequestId: "legacy-restart",
+  };
+  await saveSession(session);
+  mock.failure = 502;
+  expect((await restart()).exitCode).toBe(1);
+  expect(mock.calls()[0].clientRequestId).toBe("legacy-restart");
+  expect((await loadSession(session.handle)).t3PendingSteer).toBeUndefined();
+  mock.failure = 0;
+  expect((await restart()).exitCode).toBe(0);
+  expect(mock.calls()[1]).toEqual(mock.calls()[0]);
+  await view({ status: "interrupted", runCount: 1 });
+  expect(cli(["status", session.handle]).json).toMatchObject({
+    running: true,
+    t3ExpectedRunId: "run-2",
+    t3BaselineRunCount: 1,
+  });
+  expect(cli(["wait", session.handle, "--timeout", "0"]).exitCode).toBe(124);
+  await writeFile(
+    fixture,
+    JSON.stringify({
+      thread: {
+        status: "completed",
+        updatedAt,
+        latestRunId: "run-2",
+        runCount: 2,
+      },
+      messages: [{ role: "assistant", text: "replacement", runId: "run-2" }],
+    }),
+  );
+  expect(cli(["wait", session.handle, "--timeout", "1"])).toMatchObject({
+    exitCode: 0,
+    json: { result: "replacement" },
+  });
+  expect((await loadSession(session.handle)).t3ExpectedRunId).toBeUndefined();
+  await view({ runCount: 2, latestRunId: "run-2" });
+  mock.delivery = "queued";
+  expect((await restart()).json.error).toContain("queued");
+  expect(mock.calls()[2].clientRequestId).not.toBe(
+    mock.calls()[0].clientRequestId,
+  );
+  expect(
+    Object.values((await loadSession(session.handle)).t3PendingSteers ?? {}),
+  ).toEqual([
+    { clientRequestId: mock.calls()[2].clientRequestId, mode: "restart" },
+  ]);
+});
+
+test("T3 credential parsing refuses corrupt state and symlinks without exposing contents", async () => {
+  await writeFile(credentialFile(), fakeToken, { mode: 0o600 });
+  expect((await invoke("t3", "status")).exitCode).toBe(1);
+  await writeFile(credentialFile(), JSON.stringify({ token: fakeToken }));
+  expect((await invoke("t3", "status")).json.error).toContain(
+    "Invalid T3 credential",
+  );
+  await rm(credentialFile());
+  await symlink(fixture, credentialFile());
+  expect((await invoke("t3", "status")).json.error).toContain("Cannot open");
+});
+
+test("T3 login requires a reachable CLI and a valid token lifetime", async () => {
+  using mock = await fakeMcp();
+  mock.lifetime = 0;
+  expect((await invoke("t3", "login")).json.error).toContain(
+    "Invalid T3 response",
+  );
+  process.env.SMART_ROUTER_T3_CLI = join(directory, "nonexistent");
+  expect((await invoke("t3", "login")).json.error).toContain("Start T3");
+  expect(await Bun.file(credentialFile()).exists()).toBe(false);
+});
+
+test.each([200, 503])(
+  "T3 revokes an unsaved credential or directs the user to revoke manually (HTTP %i)",
+  async (code) => {
+    using mock = await fakeMcp();
+    mock.blockSave = true;
+    mock.revokeStatus = code;
+    expect((await invoke("t3", "login")).json.error).toContain(
+      code === 200 ? "state permissions" : "Revoke smart-router",
+    );
+    expect(mock.requests.at(-1)?.path).toBe("/oauth/mcp/revoke");
+  },
+);
+
+test("the MCP transport rejects raw thread ids and unclaimed requests even with a valid sign-in", async () => {
+  using mock = await fakeMcp();
+  expect((await invoke("t3", "login")).exitCode).toBe(0);
+  await attachT3Session(session.handle, TEST_T3_THREAD_ID);
+  for (const target of [TEST_T3_THREAD_ID, session.handle])
+    await expect(
+      sendT3Steer(target, "redirect", "steer", "unclaimed"),
+    ).rejects.toThrow();
+  expect(mock.requests.some((request) => request.path === "/mcp")).toBe(false);
 });

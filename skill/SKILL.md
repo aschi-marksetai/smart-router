@@ -25,6 +25,10 @@ To retry a T3 child, run `smart-router retry <handle> --launch` (add `--up` to e
 
 Use `status`, `sessions`, `wait`, `send` and `wake` by handle. T3 sends queue without interrupting a busy child. `stop` cancels pending wakes but cannot stop the thread: stop it in T3. The `/sr` All view marks these rows T3. Routine polling reads no messages; settled `status` and `wait` cache the final reply. T3 stuck flags use `updatedAt` silence alone because CPU is unavailable. The CLI defaults to `~/.t3/bin/t3`; override with `SMART_ROUTER_T3_CLI`.
 
+Follow up on an attached T3 child by handle, including Codex children. Use `smart-router steer <handle> "<message>"` to redirect a running turn or add `--interrupt` to interrupt and restart it. Use `smart-router send <handle> "<message>"` for a queued follow-up. Continue tracking the same handle with `status` or `wait`.
+
+Only the user should run `smart-router t3 login`. It grants Full access for 30 days. Check local expiry with `smart-router t3 status`. The user can revoke with `smart-router t3 logout`. If steering fails, report the error and next step. Never silently queue instead. For uncertain delivery, inspect the thread before retrying the identical command with the same sign-in.
+
 ## Delegate
 
 ```sh

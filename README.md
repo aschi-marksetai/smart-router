@@ -255,6 +255,16 @@ Wakes armed during a turn started by an older smart-router binary can be lost wh
 
 In T3 Code, `smart-router route "<task>" --launch --cwd <repo>` registers a session and returns `launch.handle`. After `delegate_task`, run `smart-router attach <handle> --t3-thread <childThreadId>`. Use `status`, `sessions`, `wait`, `send` and `wake` by handle; T3 sends queue when busy. Unattached launches are removed after 15 minutes. `stop` cancels pending wakes and asks you to stop the thread in T3. T3 sessions do not consume smart-router spawn capacity. The CLI defaults to `~/.t3/bin/t3`, overridable with `SMART_ROUTER_T3_CLI`. Routine polling uses zero messages; settled status/wait reads cache the final reply. T3 stuck detection uses `updatedAt` silence alone, without CPU. `/sr` shows a T3 marker.
 
+For mid-turn follow-ups, the user runs `smart-router t3 login` on the T3 host. This grants **Full access** through [T3's outside-agent OAuth flow](https://t3.codes/docs/outside-agents) so smart-router can steer full-access delegates. The command uses `t3 mcp url` (HTTPS or loopback) and consumes a one-time pairing code privately. Keep the state directory local and outside repositories and sync folders. The credential lives at `~/.local/state/smart-router/t3-oauth` (or `$SMART_ROUTER_STATE_DIR/t3-oauth`) with mode `0600`.
+
+`smart-router t3 status` reports the saved expiry and warns in the last five days of the 30-day sign-in. It checks local state only. Run `smart-router t3 logout` to revoke and remove the credential, then log in again to renew. If T3 is offline, retry logout when it is available. You can also revoke access in T3 Settings → Sharing & access.
+
+- `smart-router steer <handle> "Focus on the failing test"` redirects the running turn of an attached child.
+- `smart-router steer <handle> "Stop and check the diff" --interrupt` interrupts and restarts the turn.
+- `smart-router send <handle> "Review the result next"` queues a separate turn when busy and needs no OAuth login. T3 can treat a send as an answer to a pending question.
+
+Use `smart-router status <handle>` or `smart-router wait <handle>` to follow the result. Steering never falls back to send. If delivery is uncertain, inspect the thread first. Retry the same command with the same sign-in to reuse its pending request ID.
+
 T3 threads waiting for an answer report `needsInput: true`; `wait` exits 2 so the parent can answer in T3.
 
 A T3 child's own smart-router spawns do not inherit depth limits.

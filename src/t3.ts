@@ -1,5 +1,7 @@
 import { ingestT3Usage } from "./t3-usage.ts";
 import { resetPendingWake } from "./wakes.ts";
+import { createHash, randomUUID } from "node:crypto";
+import { sendT3Steer } from "./t3-mcp.ts";
 import { execFile } from "node:child_process";
 import { homedir } from "node:os";
 import { join } from "node:path";
@@ -7,9 +9,11 @@ import { record } from "./harness/types.ts";
 import { STUCK_SILENCE_SECONDS } from "./activity.ts";
 import {
   loadSession,
+  updateSession,
   saveT3Session,
   expireT3Launch,
   type Session,
+  type T3SteerMode,
 } from "./sessions.ts";
 
 export const T3_CLI_ENVIRONMENT_VARIABLE = "SMART_ROUTER_T3_CLI";
@@ -46,7 +50,10 @@ function text(value: unknown): string | undefined {
   if (typeof value !== "string") throw new Error("Invalid T3 string field");
   return value;
 }
-async function t3Command(args: string[], message?: string): Promise<string> {
+export async function t3Command(
+  args: string[],
+  message?: string,
+): Promise<string> {
   const binary = process.env[T3_CLI_ENVIRONMENT_VARIABLE] ?? DEFAULT_T3_CLI;
   return new Promise((resolve, reject) => {
     const child = execFile(
@@ -357,6 +364,90 @@ export async function t3Result(session: Session): Promise<Session> {
   await persistView(next, session);
   return session;
 }
+function expectedRun(runId: string, baselineRunCount?: number) {
+  return {
+    status: "running" as const,
+    t3LatestRunId: runId,
+    t3ExpectedRunId: runId,
+    t3BaselineRunCount: baselineRunCount,
+    stuck: null,
+  };
+}
+
+export function t3SteerDigest(
+  threadId: string,
+  mode: T3SteerMode,
+  message: string,
+) {
+  return createHash("sha256")
+    .update(JSON.stringify([threadId, mode, message]))
+    .digest("hex");
+}
+
+export async function steerT3Session(
+  session: Session,
+  message: string,
+  interrupt: boolean,
+) {
+  const { handle, t3ThreadId: threadId } = session;
+  if (!threadId) throw new Error("Attach a T3 launch before steering.");
+  const view = await showThread(threadId, 0).catch(() => {
+    throw new Error(
+      "Cannot read the T3 thread. Start T3 Code and check smart-router status " +
+        handle,
+    );
+  });
+  if (view.status !== "running" || view.pendingRequestCount)
+    throw new Error(
+      "Steering requires a running T3 turn. Check smart-router status " +
+        handle,
+    );
+  const mode = interrupt ? "restart" : "steer";
+  const digest = t3SteerDigest(threadId, mode, message);
+  const current = await updateSession(handle, (stored) => {
+    if (
+      stored.runner !== "t3" ||
+      stored.t3ThreadId !== threadId ||
+      stored.handle !== handle
+    )
+      throw new Error(
+        "T3 attachment changed. Check smart-router status " + handle,
+      );
+    const pending = (stored.t3PendingSteers ??= {});
+    if (stored.t3PendingSteer?.digest === digest) {
+      pending[digest] ??= {
+        clientRequestId: stored.t3PendingSteer.clientRequestId,
+        mode,
+      };
+      delete stored.t3PendingSteer;
+    }
+    pending[digest] ??= { clientRequestId: randomUUID(), mode };
+  });
+  const { clientRequestId } = current.t3PendingSteers![digest];
+  const { runId, delivery } = await sendT3Steer(
+    handle,
+    message,
+    mode,
+    clientRequestId,
+  );
+  const confirmed = delivery === (interrupt ? "restarted" : "steered");
+  await updateSession(handle, (stored) => {
+    const pending = stored.t3PendingSteers;
+    if (pending?.[digest]?.clientRequestId !== clientRequestId) return;
+    if (confirmed) {
+      delete pending[digest];
+      if (!Object.keys(pending).length) delete stored.t3PendingSteers;
+    }
+    if (runId !== (view.activeRunId ?? view.latestRunId))
+      Object.assign(stored, expectedRun(runId, view.runCount));
+  });
+  if (!confirmed)
+    throw new Error(
+      `T3 ${delivery === "queued" ? "queued the message" : "did not confirm the requested delivery"}. Check the thread before resending.`,
+    );
+  return { runId, delivery };
+}
+
 export async function sendT3Session(
   session: Session,
   message: string,
@@ -395,14 +486,7 @@ export async function sendT3Session(
     throw new Error("T3 send did not return a run id; delivery uncertain");
   while (true) {
     const stored = await loadSession(session.handle);
-    const next = {
-      ...stored,
-      status: "running" as const,
-      t3LatestRunId: runId,
-      t3ExpectedRunId: runId,
-      t3BaselineRunCount: baselineRunCount,
-      stuck: null,
-    };
+    const next = { ...stored, ...expectedRun(runId, baselineRunCount) };
     if (await saveT3Session(next, stored)) return;
   }
 }

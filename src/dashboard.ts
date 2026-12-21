@@ -7,6 +7,7 @@ import {
   sessionSummary,
 } from "./session-view.ts";
 import {
+  HANDLE_PATTERN,
   listSessions,
   loadSession,
   sessionOwner,
@@ -18,7 +19,6 @@ export const DEFAULT_DASHBOARD_HOST = "127.0.0.1";
 export const DASHBOARD_SWEEP_INTERVAL_MS = 5_000;
 const MAX_PORT = 65_535;
 const LOOPBACK_HOSTS = new Set(["localhost", "127.0.0.1", "[::1]"]);
-const HANDLE_PATTERN = /^[0-9a-f]{6}$/;
 const DASHBOARD_PROBE_TIMEOUT_MS = 10_000;
 
 export async function existingDashboard({

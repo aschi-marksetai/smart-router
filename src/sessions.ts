@@ -35,6 +35,7 @@ import {
 } from "./harness/types.ts";
 
 const HANDLE_BYTES = 3;
+export const HANDLE_PATTERN = new RegExp(`^[0-9a-f]{${HANDLE_BYTES * 2}}$`);
 const PROMPT_PREVIEW_LENGTH = 160;
 const SESSION_FILE_SUFFIX = ".json";
 const PROMPT_FILE_SUFFIX = ".prompt.md";
@@ -88,6 +89,8 @@ export type SessionRating = {
   at: string;
 };
 
+export type T3SteerMode = "steer" | "restart";
+
 export type Session = {
   handle: string;
   runner?: "t3";
@@ -96,6 +99,11 @@ export type Session = {
   t3LatestRunId?: string;
   t3ExpectedRunId?: string;
   t3BaselineRunCount?: number;
+  t3PendingSteer?: { digest: string; clientRequestId: string };
+  t3PendingSteers?: Record<
+    string,
+    { clientRequestId: string; mode: T3SteerMode }
+  >;
   t3UpdatedAt?: string;
   t3ResultKey?: string;
   t3UsageKey?: string;

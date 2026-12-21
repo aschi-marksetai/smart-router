@@ -1,7 +1,14 @@
 #!/usr/bin/env bun
 import { inheritConstraints } from "./constraints.ts";
 import { resolveRole, DISTINCT_BY_VALUES } from "./roles.ts";
-import { attachT3Session, sendT3Session, t3Result, T3_NO_LOG } from "./t3.ts";
+import { t3Login, t3Logout, t3Status } from "./t3-mcp.ts";
+import {
+  attachT3Session,
+  steerT3Session,
+  sendT3Session,
+  t3Result,
+  T3_NO_LOG,
+} from "./t3.ts";
 import {
   armWake,
   cancelWakes,
@@ -120,6 +127,7 @@ import {
 import {
   addUsage,
   createSessionHandle,
+  HANDLE_PATTERN,
   createSession,
   logActivity,
   listSessions,
@@ -353,7 +361,7 @@ export type CliDeps = {
   runInit: (options: Parameters<typeof runInit>[0]) => Promise<void>;
 };
 
-const DEFAULT_DEPS: CliDeps = {
+export const DEFAULT_DEPS: CliDeps = {
   stdout: (text) => writeOutput(1, text),
   stderr: (text) => writeOutput(2, text),
   exit: (code) => process.exit(code),
@@ -1727,7 +1735,11 @@ async function sendCommand(
   ]);
   if (session.runner === "t3") {
     await sendT3Session(session, message, options.wakeId);
-    return printResult(deps, { handle, sent: true }, "Message queued in T3");
+    return printResult(
+      deps,
+      { handle, sent: true, queued: true },
+      "Message queued in T3",
+    );
   }
   if (session.status === SESSION_STATUS.running)
     throw new Error(`session ${handle} ${RUNNING_SESSION_ERROR}`);
@@ -1844,6 +1856,19 @@ async function steerCommand(
   deps: CliDeps,
 ): Promise<void> {
   rejectOwnOrAncestor("steer", handle);
+  if (!HANDLE_PATTERN.test(handle))
+    throw new Error("Expected a smart-router session handle");
+  const target = await loadSession(handle);
+  if (target.runner === "t3") {
+    if (target.handle !== handle) throw new Error("T3 session handle mismatch");
+    const interrupted = Boolean(options.interrupt);
+    const result = await steerT3Session(target, message, interrupted);
+    return printResult(
+      deps,
+      { handle, steered: true, interrupted, ...result },
+      interrupted ? "T3 turn restarted" : "T3 turn steered",
+    );
+  }
   const session = await refreshSession(handle);
   if (session.status !== SESSION_STATUS.running)
     throw new Error(notRunningError(handle));
@@ -2572,6 +2597,17 @@ export function buildProgram(deps: CliDeps = DEFAULT_DEPS): Command {
     .action((handle, message, options) =>
       sendCommand(handle, message, options, deps),
     );
+  const t3 = program.command("t3");
+  t3.command("login")
+    .description("grant smart-router Full access to T3 via OAuth")
+    .action(async () => printResult(deps, await t3Login(), "Signed in to T3"));
+  t3.command("status").action(async () => {
+    const status = await t3Status();
+    printResult(deps, status, status.warning ?? "Signed in to T3");
+  });
+  t3.command("logout").action(async () =>
+    printResult(deps, await t3Logout(), "Signed out of T3"),
+  );
   program
     .command("steer <handle> <message>")
     .option("--interrupt")

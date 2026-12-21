@@ -149,11 +149,11 @@ Arena-runner and interrogate-reviewer default to family-distinct panels that spr
 
 Arena-runner, interrogate-reviewer, cross-judge and second-opinion require model tier 2 or higher. Tier 1 haiku/luna models and models without a tier are excluded; sonnet/terra and stronger models remain eligible. An explicit --model pin overrides the tier floor, without overriding other routing constraints.
 
-On the judge route, pass --distinct-from for every runner pick so the judge cannot score its own model's candidate. Keep the default family distinction to exclude the runners' model lines too. For example, if the seats route returns codex:gpt-6.1-terra, codex:gpt-6.2-sol and claude:claude-sonnet-5-5:
+On the judge route, pass --distinct-from for every runner pick so the judge cannot score its own model's candidate. Keep the default family distinction to exclude the runners' model lines too. For example, if the seats route returns codex:gpt-6.1-terra, codex:gpt-6.2-sol and claude:claude-sonnet-5-6:
 
 ```sh
 smart-router route "Produce the arena candidates; stop when verified" --role arena-runner --seats 3 --launch --cwd "$PWD"
-smart-router route "Judge all arena candidates; stop after scoring" --role cross-judge --launch --cwd "$PWD" --distinct-from codex:gpt-6.1-terra --distinct-from codex:gpt-6.2-sol --distinct-from claude:claude-sonnet-5-5
+smart-router route "Judge all arena candidates; stop after scoring" --role cross-judge --launch --cwd "$PWD" --distinct-from codex:gpt-6.1-terra --distinct-from codex:gpt-6.2-sol --distinct-from claude:claude-sonnet-5-6
 ```
 
 Use the actual runner harness:model picks in the second command. If no independent judge survives, report that constraint instead of reusing a runner family.

@@ -521,6 +521,39 @@ test("unchanged refreshes do not write or increment the revision", async () => {
   expect(session.t3Revision).toBe(revision);
   expect((await stat(sessionPath(session.handle))).mtimeMs).toBe(modified);
 });
+test("result read failure excludes the previous turn in status and wait", async () => {
+  const firstRun = `${TEST_T3_RUN_PREFIX}1`;
+  const nextRun = `${TEST_T3_RUN_PREFIX}2`;
+  await view({ status: "completed", latestRunId: firstRun, runCount: 1 }, [
+    { role: "assistant", runId: firstRun, text: "A" },
+  ]);
+  session = await attachT3Session(session.handle, TEST_T3_THREAD_ID);
+  expect(cli(["status", session.handle]).json.result).toBe("A");
+  const data = JSON.parse(await readFile(fixture, "utf8"));
+  data.sendReply = { runId: nextRun, delivery: "queued" };
+  await writeFile(fixture, JSON.stringify(data));
+  expect(cli(["send", session.handle, "new turn"]).exitCode).toBe(0);
+  await view({ status: "completed", latestRunId: nextRun, runCount: 2 }, [
+    { role: "assistant", runId: nextRun, text: "B" },
+  ]);
+  const failed = JSON.parse(await readFile(fixture, "utf8"));
+  failed.failResult = "result unavailable";
+  await writeFile(fixture, JSON.stringify(failed));
+  expect(cli(["status", session.handle])).toMatchObject({
+    exitCode: 0,
+    json: {
+      result: "",
+      warning: expect.stringContaining("result unavailable"),
+    },
+  });
+  delete failed.failResult;
+  await writeFile(fixture, JSON.stringify(failed));
+  expect(cli(["wait", session.handle])).toMatchObject({
+    exitCode: 0,
+    json: { result: "B" },
+  });
+  expect((await loadSession(session.handle)).status).toBe("done");
+});
 test("result read failure keeps the cached reply and warns in status and wait", async () => {
   session = await attachT3Session(session.handle, TEST_T3_THREAD_ID);
   await view({ status: "completed" });
@@ -540,6 +573,23 @@ test("result read failure keeps the cached reply and warns in status and wait", 
       result: "final reply",
       warning: expect.stringContaining("result unavailable"),
     },
+  });
+});
+test("result read failure keeps the cached reply of a session without a turn start", async () => {
+  session = await attachT3Session(session.handle, TEST_T3_THREAD_ID);
+  await view({ status: "completed" });
+  await refreshT3Session(session);
+  await t3Result(session);
+  const legacy = await loadSession(session.handle);
+  delete legacy.t3TurnStartRunId;
+  await saveSession(legacy);
+  const data = JSON.parse(await readFile(fixture, "utf8"));
+  data.failResult = "result unavailable";
+  await writeFile(fixture, JSON.stringify(data));
+  expect(cli(["status", session.handle]).json).toMatchObject({
+    status: "done",
+    result: "final reply",
+    warning: expect.stringContaining("result unavailable"),
   });
 });
 test("human requests stop wait with exit 2 and expose warning and needsInput", async () => {

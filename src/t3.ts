@@ -342,6 +342,22 @@ function runOrdinal(prefix: string, runId?: string): number {
   return /^\d+$/.test(suffix) ? Number(suffix) : NaN;
 }
 
+function turnRunOrdinals(session: Session) {
+  const prefix = `run:thread:${encodeURIComponent(session.t3ThreadId!)}:ordinal:`;
+  const start =
+    session.t3TurnStartRunId === null
+      ? 1
+      : runOrdinal(prefix, session.t3TurnStartRunId);
+  return { prefix, start };
+}
+
+function resultFromEarlierTurn(session: Session): boolean {
+  if (session.t3TurnStartRunId === undefined) return false;
+  if (session.t3ResultKey === session.t3TurnStartRunId) return false;
+  const { prefix, start } = turnRunOrdinals(session);
+  return !(runOrdinal(prefix, session.t3ResultKey) >= start);
+}
+
 export async function t3Result(session: Session): Promise<Session> {
   if (
     session.runner !== "t3" ||
@@ -352,15 +368,11 @@ export async function t3Result(session: Session): Promise<Session> {
     return session;
   const next = structuredClone(session);
   try {
-    const runPrefix = `run:thread:${encodeURIComponent(session.t3ThreadId)}:ordinal:`;
     for (let messageLimit = 1; ; messageLimit *= 2) {
       const view = await showThread(session.t3ThreadId, messageLimit);
       applyView(next, view);
       if (next.status === "running") break;
-      const startOrdinal =
-        next.t3TurnStartRunId === null
-          ? 1
-          : runOrdinal(runPrefix, next.t3TurnStartRunId);
+      const { prefix: runPrefix, start: startOrdinal } = turnRunOrdinals(next);
       const latestOrdinal = runOrdinal(runPrefix, view.latestRunId);
       const canUseEarlierRuns =
         next.status === "done" && latestOrdinal >= startOrdinal;
@@ -390,6 +402,11 @@ export async function t3Result(session: Session): Promise<Session> {
       break;
     }
   } catch (error) {
+    if (resultFromEarlierTurn(next)) {
+      next.result = "";
+      next.lastResult = "";
+      next.t3ResultKey = undefined;
+    }
     noteError(next, error);
   }
   await ingestT3Usage(next);

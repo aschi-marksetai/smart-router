@@ -94,7 +94,7 @@ export async function t3Command(
     child.stdin?.end(message);
   });
 }
-async function showThread(id: string, messages: 0 | 1): Promise<ThreadView> {
+async function showThread(id: string, messages: number): Promise<ThreadView> {
   const value = record(
     JSON.parse(
       await t3Command([
@@ -199,6 +199,7 @@ export async function attachT3Session(
     t3ThreadId: threadId,
     t3UpdatedAt: view.updatedAt,
     t3LatestRunId: view.latestRunId,
+    t3TurnStartRunId: view.activeRunId ?? view.latestRunId ?? null,
     ...t3State(view),
   };
   // delegate_task takes the model from the caller, so the thread may not run the planned pick.
@@ -234,6 +235,7 @@ function applyView(next: Session, view: ThreadView): void {
     next.stuck = null;
     return;
   }
+  if (next.t3ExpectedRunId) next.t3TurnStartRunId ??= next.t3ExpectedRunId;
   next.t3ExpectedRunId = undefined;
   next.t3BaselineRunCount = undefined;
   const state = t3State(view);
@@ -334,6 +336,12 @@ export async function refreshT3Sessions(
   );
   return sessions.filter((_, index) => retained[index]);
 }
+function runOrdinal(prefix: string, runId?: string): number {
+  if (!runId?.startsWith(prefix)) return NaN;
+  const suffix = runId.slice(prefix.length);
+  return /^\d+$/.test(suffix) ? Number(suffix) : NaN;
+}
+
 export async function t3Result(session: Session): Promise<Session> {
   if (
     session.runner !== "t3" ||
@@ -344,18 +352,42 @@ export async function t3Result(session: Session): Promise<Session> {
     return session;
   const next = structuredClone(session);
   try {
-    const view = await showThread(session.t3ThreadId, 1);
-    applyView(next, view);
-    if (next.status !== "running") {
-      next.result = view.latestRunId
-        ? (view.messages.findLast(
-            (message) =>
-              message.role === "assistant" &&
-              message.runId === view.latestRunId,
-          )?.text ?? "")
-        : "";
+    const runPrefix = `run:thread:${encodeURIComponent(session.t3ThreadId)}:ordinal:`;
+    for (let messageLimit = 1; ; messageLimit *= 2) {
+      const view = await showThread(session.t3ThreadId, messageLimit);
+      applyView(next, view);
+      if (next.status === "running") break;
+      const startOrdinal =
+        next.t3TurnStartRunId === null
+          ? 1
+          : runOrdinal(runPrefix, next.t3TurnStartRunId);
+      const latestOrdinal = runOrdinal(runPrefix, view.latestRunId);
+      const canUseEarlierRuns =
+        next.status === "done" && latestOrdinal >= startOrdinal;
+      const reply = view.messages.findLast(({ role, text, runId }) => {
+        if (role !== "assistant" || !text.trim() || !runId) return false;
+        if (runId === view.latestRunId) return true;
+        const ordinal = runOrdinal(runPrefix, runId);
+        return (
+          canUseEarlierRuns &&
+          ordinal >= startOrdinal &&
+          ordinal < latestOrdinal
+        );
+      });
+      const reachedEarlierTurn = view.messages.some(
+        ({ runId }) => runOrdinal(runPrefix, runId) < startOrdinal,
+      );
+      if (
+        !reply &&
+        canUseEarlierRuns &&
+        !reachedEarlierTurn &&
+        view.messages.length === messageLimit
+      )
+        continue;
+      next.result = reply?.text ?? "";
       next.lastResult = next.result;
       next.t3ResultKey = view.latestRunId;
+      break;
     }
   } catch (error) {
     noteError(next, error);
@@ -370,6 +402,7 @@ function expectedRun(runId: string, baselineRunCount?: number) {
     t3LatestRunId: runId,
     t3ExpectedRunId: runId,
     t3BaselineRunCount: baselineRunCount,
+    t3TurnStartRunId: runId,
     stuck: null,
   };
 }

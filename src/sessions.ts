@@ -99,6 +99,7 @@ export type Session = {
   t3LatestRunId?: string;
   t3ExpectedRunId?: string;
   t3BaselineRunCount?: number;
+  t3TurnStartRunId?: string | null;
   t3PendingSteer?: { digest: string; clientRequestId: string };
   t3PendingSteers?: Record<
     string,

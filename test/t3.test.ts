@@ -46,8 +46,12 @@ const saved = {
 };
 const TEST_T3_THREAD_ID =
   "thread:delegated-task:command%3Amcp%3A88e0911f-136c-4cff-a770-b45d4445e762%3Adelegate-task%3A6d558d53-1fee-496d-8fd6-80a6c093db42";
+const TEST_T3_RUN_PREFIX = `run:thread:${encodeURIComponent(TEST_T3_THREAD_ID)}:ordinal:`;
 const updatedAt = new Date().toISOString();
-async function view(values: Record<string, unknown> = {}) {
+async function view(
+  values: Record<string, unknown> = {},
+  messages = [{ role: "assistant", runId: "run-1", text: "final reply" }],
+) {
   await writeFile(
     fixture,
     JSON.stringify({
@@ -58,7 +62,7 @@ async function view(values: Record<string, unknown> = {}) {
         latestRunId: "run-1",
         ...values,
       },
-      messages: [{ role: "assistant", runId: "run-1", text: "final reply" }],
+      messages,
     }),
   );
 }
@@ -93,9 +97,9 @@ if(value.delayMs){await Bun.sleep(value.delayMs);appendFileSync(calls,JSON.strin
 if(value.fail||(argv[1]==="send"&&value.failSend)||(argv.at(-1)==="1"&&value.failResult)){console.error(value.failSend??value.failResult??(typeof value.fail==="string"?value.fail:"fake T3 failure"));process.exit(1);}
 if(argv[1]==="show"&&value.views?.length){const shown=value.views.shift();writeFileSync(file,JSON.stringify(value));if(argv.at(-1)==="0")shown.messages=[];console.log(JSON.stringify(shown));process.exit(0);}
 if(argv[1]==="send"){
- value.thread.status="running";value.thread.latestRunId="run-2";value.thread.updatedAt=new Date().toISOString();
+ value.thread.status="running";value.thread.latestRunId=value.sendReply?.runId??"run-2";value.thread.updatedAt=new Date().toISOString();
  writeFileSync(file,JSON.stringify(value));console.log(JSON.stringify(value.sendReply??{runId:"run-2",delivery:"queued"}));
-}else {if(argv.at(-1)==="0")value.messages=[];console.log(JSON.stringify(value));}
+}else {const limit=Number(argv.at(-1));if(limit===0)value.messages=[];else if(Array.isArray(value.messages))value.messages=value.messages.slice(-limit);console.log(JSON.stringify(value));}
 `,
   );
   await chmod(binary, 0o755);
@@ -207,6 +211,53 @@ test("routine sweeps read zero messages; settled status caches result for wait a
   expect(
     (await history()).filter((call) => call.argv.at(-1) === "1"),
   ).toHaveLength(2);
+});
+test("status and wait retain a reply after an empty T3 continuation", async () => {
+  const firstRun = `${TEST_T3_RUN_PREFIX}1`;
+  const continuation = `${TEST_T3_RUN_PREFIX}2`;
+  await view({ latestRunId: firstRun, runCount: 1 });
+  session = await attachT3Session(session.handle, TEST_T3_THREAD_ID);
+  await view({ status: "completed", latestRunId: continuation, runCount: 2 }, [
+    { role: "assistant", runId: firstRun, text: "A" },
+    {
+      role: "system",
+      runId: continuation,
+      text: "Background command finished",
+    },
+  ]);
+  for (const command of ["status", "wait"]) {
+    expect(cli([command, session.handle])).toMatchObject({
+      exitCode: 0,
+      json: { result: "A" },
+    });
+  }
+  expect((await loadSession(session.handle)).status).toBe("done");
+});
+test("an empty T3 turn sent after completion excludes the previous reply", async () => {
+  const firstRun = `${TEST_T3_RUN_PREFIX}1`;
+  const nextRun = `${TEST_T3_RUN_PREFIX}2`;
+  const messages = [{ role: "assistant", runId: firstRun, text: "A" }];
+  await view(
+    { status: "completed", latestRunId: firstRun, runCount: 1 },
+    messages,
+  );
+  session = await attachT3Session(session.handle, TEST_T3_THREAD_ID);
+  expect(cli(["status", session.handle]).json.result).toBe("A");
+  const data = JSON.parse(await readFile(fixture, "utf8"));
+  data.sendReply = { runId: nextRun, delivery: "queued" };
+  await writeFile(fixture, JSON.stringify(data));
+  expect(cli(["send", session.handle, "new turn"]).exitCode).toBe(0);
+  await view(
+    { status: "completed", latestRunId: nextRun, runCount: 2 },
+    messages,
+  );
+  for (const command of ["status", "wait"]) {
+    expect(cli([command, session.handle])).toMatchObject({
+      exitCode: 0,
+      json: { result: "" },
+    });
+  }
+  expect((await loadSession(session.handle)).status).toBe("done");
 });
 test("T3 send queues while busy and wake sends without waiting for the current turn", async () => {
   session = await attachT3Session(session.handle, TEST_T3_THREAD_ID);
@@ -1095,6 +1146,38 @@ test.each([false, true])(
     });
   },
 );
+
+test("a same-run T3 steer preserves the queued turn boundary", async () => {
+  const activeRun = `${TEST_T3_RUN_PREFIX}1`;
+  const queuedRun = `${TEST_T3_RUN_PREFIX}2`;
+  await view({ activeRunId: activeRun, latestRunId: activeRun, runCount: 1 });
+  using mock = await fakeMcp();
+  mock.runId = activeRun;
+  const data = JSON.parse(await readFile(fixture, "utf8"));
+  data.sendReply = { runId: queuedRun, delivery: "queued" };
+  await writeFile(fixture, JSON.stringify(data));
+  session = await attachT3Session(session.handle, TEST_T3_THREAD_ID);
+  expect((await invoke("t3", "login")).exitCode).toBe(0);
+  expect(cli(["send", session.handle, "new turn"])).toMatchObject({
+    exitCode: 0,
+    json: { queued: true },
+  });
+  expect(await invoke("steer", session.handle, "redirect")).toMatchObject({
+    exitCode: 0,
+    json: { runId: activeRun, delivery: "steered" },
+  });
+  await view({ status: "completed", latestRunId: queuedRun, runCount: 2 }, [
+    { role: "assistant", runId: activeRun, text: "A" },
+  ]);
+  expect(cli(["status", session.handle])).toMatchObject({
+    exitCode: 0,
+    json: { status: "done", result: "" },
+  });
+  expect(cli(["wait", session.handle, "--timeout", "1"])).toMatchObject({
+    exitCode: 0,
+    json: { result: "" },
+  });
+});
 
 test("a lost T3 steer keeps its request id across a different successful steer", async () => {
   using mock = await fakeMcp();
